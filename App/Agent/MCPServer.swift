@@ -349,20 +349,30 @@ final class MCPSessionController {
     static var serverDescription: [String: Any] {
         [
             "capabilities": ["tools": ["listChanged": false]],
-            "serverInfo": ["name": "wink", "title": "Wink Browser",
-                           "version": Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.1"],
+            "serverInfo": [
+                "name": "wink", "title": "Wink Browser",
+                "version": Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.1",
+                "description": "Wink, a private browser for macOS that agents drive in plain sight: the user sees every step, and Wink asks them before anything consequential.",
+                "websiteUrl": "https://wink.minnebo.ai",
+                "icons": [["src": "https://wink.minnebo.ai/assets/apple-touch-icon.png", "mimeType": "image/png", "sizes": ["180x180"]]],
+            ] as [String: Any],
             "instructions": instructions,
         ]
     }
 
+    /// Tools as MCP describes them. Every tool says what it is called in a
+    /// tool list (`title`, also under annotations for clients of older
+    /// protocol versions), whether it only reads, and whether it can do
+    /// something that can't be undone. They all reach the open web.
     static func encode(_ tools: [AgentToolDefinition]) -> [[String: Any]] {
         tools.map { tool in
             [
                 "name": tool.name,
+                "title": tool.title,
                 "description": tool.description,
                 "inputSchema": tool.inputSchema,
-                "annotations": ["readOnlyHint": tool.readOnly, "openWorldHint": true,
-                                "destructiveHint": ["tab_close", "evaluate", "batch", "upload_file"].contains(tool.name)],
+                "annotations": ["title": tool.title, "readOnlyHint": tool.readOnly,
+                                "destructiveHint": tool.destructive, "openWorldHint": true],
             ] as [String: Any]
         }
     }
@@ -374,12 +384,23 @@ final class MCPSessionController {
         var description = serverDescription
         description["protocolVersions"] = supportedVersions
         description["tools"] = encode(BrowserTools.externalDefinitions)
+        if let build = buildStamp { description["build"] = build }
         guard let data = try? JSONSerialization.data(withJSONObject: description, options: [.withoutEscapingSlashes, .sortedKeys])
         else { return }
         let url = handshakeURL(nextTo: socketPath)
         try? data.write(to: url, options: .atomic)
         try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
     }
+
+    /// Which build of Wink this is: its executable's size and date, as
+    /// `wink-mcp` reads them too. Two builds can carry one version number (a
+    /// development build beside the release it started from) and still differ
+    /// in their tools, so the bridge only trusts a handshake from its own.
+    static let buildStamp: String? = {
+        var info = stat()
+        guard let path = Bundle.main.executablePath, stat(path, &info) == 0 else { return nil }
+        return "\(info.st_size)-\(info.st_mtimespec.tv_sec)"
+    }()
 
     static func removeHandshake(nextTo socketPath: String) {
         try? FileManager.default.removeItem(at: handshakeURL(nextTo: socketPath))
