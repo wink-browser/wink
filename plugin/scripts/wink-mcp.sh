@@ -84,7 +84,6 @@ printf 'wink plugin: no Wink to start (%s); offering the setup tool\n' "$WHY" >&
 
 NL='
 '
-CR=$(printf '\r')
 
 # Reads one JSON-RPC message from $1 into METHOD, ID (as JSON; empty for a
 # notification), PROTOCOL (params.protocolVersion), TOOL (params.name) and, for
@@ -92,48 +91,55 @@ CR=$(printf '\r')
 # takes as an introduction that needs no answer.
 read_message() {
     message=$(printf '%s\n' "$1" | LC_ALL=C awk '
-function value(from, to, raw, text) {
+# Only the top of the message matters: its id and method, and two members of
+# params. Everything else is walked past, one character at a time, keeping
+# track of strings and of how deep the braces go. The line is taken in pieces
+# of 4096 characters, so that a long message costs time in proportion to its
+# length in every awk, also the ones whose substr is slow on long strings.
+function value(from, to, quoted) {
     if (depth == 1 && object[1]) {
-        if (key[1] == "id") { id = raw; idFrom = keyAt[1]; idTo = to }
-        else if (key[1] == "method") method = text
-    } else if (depth == 2 && object[1] && object[2] && key[1] == "params") {
-        if (key[2] == "protocolVersion") protocol = text
-        else if (key[2] == "name") tool = text
+        if (key[1] == "id") { id = substr(s, from, to - from + 1); idFrom = keyAt[1]; idTo = to }
+        else if (key[1] == "method" && quoted) method = substr(s, from + 1, to - from - 1)
+    } else if (depth == 2 && object[1] && object[2] && key[1] == "params" && quoted) {
+        if (key[2] == "protocolVersion") protocol = substr(s, from + 1, to - from - 1)
+        else if (key[2] == "name") tool = substr(s, from + 1, to - from - 1)
     }
+}
+function a_string(from, to) {               # a key or a value
+    if (depth > 0 && object[depth] && wantKey[depth]) {
+        wantKey[depth] = 0
+        if (depth == 1 || (depth == 2 && key[1] == "params")) {
+            key[depth] = substr(s, from + 1, to - from - 1); keyAt[depth] = from
+        }
+    } else if (depth <= 2) value(from, to, 1)
 }
 {
     s = $0; n = length(s)
     depth = 0; method = ""; id = ""; protocol = ""; tool = ""; idFrom = 0; idTo = 0
-    i = 1
-    while (i <= n) {
-        c = substr(s, i, 1)
-        if (c == "\"") {                    # a string: a key or a value
-            j = i + 1
-            while (j <= n) {
-                d = substr(s, j, 1)
-                if (d == "\\") j += 2
-                else if (d == "\"") break
-                else j++
+    in_string = 1; escaped = 2; in_word = 3   # a word: a number, true, false or null
+    state = 0
+    for (base = 0; base < n; base += 4096) {
+        piece = substr(s, base + 1, 4096); m = length(piece)
+        for (q = 1; q <= m; q++) {
+            c = substr(piece, q, 1); at = base + q
+            if (state == in_string) {
+                if (c == "\\") state = escaped
+                else if (c == "\"") { state = 0; a_string(began, at) }
+                continue
             }
-            if (depth > 0 && object[depth] && wantKey[depth]) {
-                key[depth] = substr(s, i + 1, j - i - 1); keyAt[depth] = i; wantKey[depth] = 0
-            } else value(i, j, substr(s, i, j - i + 1), substr(s, i + 1, j - i - 1))
-            i = j + 1
-        } else if (c == "{" || c == "[") {
-            depth++; object[depth] = (c == "{"); wantKey[depth] = (c == "{"); key[depth] = ""
-            i++
-        } else if (c == "}" || c == "]") {
-            depth--; i++
-        } else if (c == ",") {
-            if (depth > 0 && object[depth]) wantKey[depth] = 1
-            i++
-        } else if (c == ":" || c == " " || c == "\t" || c == "\r") {
-            i++
-        } else {                            # a number, true, false or null
-            j = i
-            while (j <= n && index(",}] \t\r", substr(s, j, 1)) == 0) j++
-            value(i, j - 1, substr(s, i, j - i), "")
-            i = j
+            if (state == escaped) { state = in_string; continue }
+            if (state == in_word) {
+                if (index(",}] \t\r", c) == 0) continue
+                state = 0
+                if (depth <= 2) value(began, at - 1, 0)
+            }
+            if (c == "\"") { began = at; state = in_string }
+            else if (c == "{" || c == "[") {
+                depth++; object[depth] = (c == "{"); wantKey[depth] = (c == "{"); key[depth] = ""
+            }
+            else if (c == "}" || c == "]") depth--
+            else if (c == ",") { if (depth > 0 && object[depth]) wantKey[depth] = 1 }
+            else if (c != ":" && c != " " && c != "\t" && c != "\r") { began = at; state = in_word }
         }
     }
     gsub(/\\\//, "/", method)               # some clients write tools\/call
@@ -205,8 +211,9 @@ READY='Wink is installed and connected. Its browser tools are available in this 
 
 INITIALIZE=
 
+# A line may end in a carriage return: the scan takes that for blank space, and
+# so does Wink.
 while IFS= read -r line || [ -n "$line" ]; do
-    line=${line%"$CR"}
     [ -n "$line" ] || continue
     read_message "$line"
     # A message the real server should get once it takes over, if it does.
