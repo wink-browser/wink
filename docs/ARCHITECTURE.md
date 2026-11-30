@@ -45,6 +45,7 @@ CEF browsers embedded in a native view use CEF's lightweight *Alloy* runtime sty
 | `App/Agent/` | `AgentHub` (consent, activity, pause/take-over, Stop), `Guardrails`, `BrowserTools`, `CDPSession`, `PageScripts` (JS), `MCPServer`, `ClaudeAPIEngine`, `ClaudeCodeEngine`, agent panel |
 | `App/Services/` | History (SQLite), favicons, downloads, sessions, tab sleeping, content-blocker settings sync, updates through Sparkle with the anonymous counts (`Updates.swift`), importing logins, history and bookmarks from other browsers (`BrowserImport.swift`) |
 | `Bridge/` | `wink-mcp`: stdio ⇄ unix-socket relay for MCP clients; answers the handshake while Wink is closed, opens Wink on the first tool call, reconnects after a restart |
+| `plugin/` | The Wink plugin for Claude: a shell launcher that finds Wink, checks its signature and starts `wink-mcp` (and stands in for it while Wink isn't installed), an installer, and three skills. `.claude-plugin/marketplace.json` at the root lists it |
 | `Resources/` | Info.plists, app icon and the cut-out eye (both built from `Brand/wink-eye.jpg` by `make icon`), blocklist (+ NOTICE) |
 | `scripts/` | `bootstrap.sh`, `bundle.sh` (assemble + sign), `release.sh` (Developer ID + notarization + DMG), `update_blocklist.py`, `make_icon.swift` |
 | `Tests/` | C++ unit tests for the content blocker; `agent_e2e.py`, the end-to-end agent suite CI runs against a headless Wink |
@@ -89,6 +90,8 @@ If a Command Line Tools upgrade left a stale `usr/include/swift/module.modulemap
 ```sh
 sudo rm /Library/Developer/CommandLineTools/usr/include/swift/module.modulemap
 ```
+
+From the macOS 27 SDK on, SwiftUI's `@State` is a macro whose compiler plugin (SwiftUIMacros) ships with Xcode only, so with the Command Line Tools alone every view fails with *plugin for module 'SwiftUIMacros' not found*. The tools also carry the previous SDK, and CMake builds against that one when it sees no plugin. With Xcode selected, nothing changes.
 
 Dev builds pass Chromium `--use-mock-keychain` (`WINK_DEV_MOCK_KEYCHAIN=ON`), because ad-hoc signatures change on every build and would trigger a Keychain prompt each launch. Release builds should turn this off so cookies are encrypted with Wink's own Keychain item.
 

@@ -23,6 +23,8 @@
   &nbsp;·&nbsp;
   <a href="https://wink.minnebo.ai/vs-playwright">Wink vs Playwright</a>
   &nbsp;·&nbsp;
+  <a href="plugin">Claude plugin</a>
+  &nbsp;·&nbsp;
   <a href="docs/AGENTS.md">Agent docs</a>
   &nbsp;·&nbsp;
   <a href="CONTRIBUTING.md">Contribute</a>
@@ -57,7 +59,19 @@ Wink is a native Mac browser (AppKit and SwiftUI) on the Chromium engine. Agents
 
 ## Quick start
 
-**1. Install.** [Download Wink](https://wink.minnebo.ai/download) (signed and notarized), drag it to Applications and open it once. If [Claude Code](https://claude.com/claude-code) is on your Mac, Wink adds itself to Claude Code's MCP servers. Nothing opens until an agent uses a tool; then Wink opens by itself.
+**1. Install.** Pick one:
+
+- **From Claude Code, with the plugin.** Wink has a [plugin for Claude](plugin): the browser tools, plus skills that teach Claude to use them well.
+
+  ```
+  /plugin install wink --marketplace wink-browser/wink
+  ```
+
+  Then run `/wink:setup`. Claude says what it is about to download, and installs the signed, notarized Wink app once you agree.
+
+- **By hand.** [Download Wink](https://wink.minnebo.ai/download) (signed and notarized), drag it to Applications and open it once. If [Claude Code](https://claude.com/claude-code) is on your Mac and doesn't have the plugin, Wink adds itself to Claude Code's MCP servers.
+
+Either way, nothing opens until an agent uses a tool; then Wink opens by itself.
 
 **2. Ask.** In any Claude Code session:
 
@@ -65,7 +79,7 @@ Wink is a native Mac browser (AppKit and SwiftUI) on the Chromium engine. Agents
 
 The first time, Wink asks whether to let Claude Code browse.
 
-**3. Go headless (optional).** For parallel sessions or CI, give each agent a private, invisible, throwaway Wink:
+**3. Go headless (optional).** For parallel sessions or CI, give each agent a private, invisible, throwaway Wink. With the plugin, start Claude with `WINK_MCP_HEADLESS=1` in its environment. Without it:
 
 ```sh
 claude mcp add --scope user wink-headless -- /Applications/Wink.app/Contents/MacOS/wink-mcp --headless
@@ -196,6 +210,7 @@ Wink embeds real Chromium through CEF instead of forking it: Blink, V8, site iso
 | [`App/`](App) | The Swift browser: windows and tabs, the interface, agents (`App/Agent`: MCP server, tools, consent), services |
 | [`Engine/`](Engine) | Objective-C++ over CEF: runtime, the per-tab web view, profiles, the network privacy core |
 | [`Bridge/`](Bridge) | `wink-mcp`, the stdio ⇄ socket relay that MCP clients launch, including `--headless` |
+| [`plugin/`](plugin) | The Wink plugin for Claude: a launcher that finds Wink and starts `wink-mcp`, and three skills |
 | [`Helper/`](Helper) | Every sandboxed Chromium child process |
 | [`Tests/`](Tests) | Engine unit tests and the end-to-end agent suite that CI runs headless |
 | [`docs/`](docs) | [Architecture](docs/ARCHITECTURE.md), [Agents](docs/AGENTS.md), [Privacy](docs/PRIVACY.md), [Releasing](docs/RELEASING.md) |

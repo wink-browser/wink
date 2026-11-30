@@ -1,0 +1,21 @@
+{
+  "name": "wink",
+  "displayName": "Wink Browser",
+  "version": "1.0.0",
+  "description": "Give Claude a real browser on your Mac, and watch it work. Wink is a private, open-source browser built for agents: Claude browses, fills in forms, and tests and debugs web apps, while Wink shows every step and asks before anything consequential. For Macs with Apple silicon; /wink:setup installs the free Wink app.",
+  "author": {
+    "name": "The Wink Authors",
+    "url": "https://wink.minnebo.ai"
+  },
+  "homepage": "https://wink.minnebo.ai",
+  "repository": "https://github.com/wink-browser/wink",
+  "license": "Apache-2.0",
+  "keywords": ["browser", "browser-automation", "web", "testing", "debugging", "playwright", "mcp", "macos"],
+  "icon": "./assets/icon.jpg",
+  "network": {
+    "hosts": ["github.com", "*.githubusercontent.com"]
+  },
+  "documentationUrl": "https://github.com/wink-browser/wink/blob/main/docs/AGENTS.md",
+  "supportUrl": "https://github.com/wink-browser/wink/issues",
+  "privacyPolicyUrl": "https://github.com/wink-browser/wink/blob/main/docs/PRIVACY.md"
+}

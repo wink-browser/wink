@@ -50,6 +50,25 @@ Then tell installed copies about it. The website ([wink.minnebo.ai](https://wink
 
 Bump `version` and `notes`, replace `sparkle`, commit, and deploy with `vercel deploy --prod`. The Download button needs no change: it always points at `releases/latest/download/Wink.dmg`. The feed must name the version's own URL (`releases/download/v<version>/Wink.dmg`), because its signature covers exactly that file.
 
+## The Claude plugin
+
+The plugin in `plugin/` has its own version, in `plugin/.claude-plugin/plugin.json` and again as `VERSION` in `plugin/scripts/wink-mcp.sh` (a test keeps the two equal). People get it from two places, and both read this repository:
+
+- **This repository as a marketplace** (`.claude-plugin/marketplace.json`): `/plugin install wink --marketplace wink-browser/wink` installs what is on `main`. Claude Code offers an update when the version changes, so raise it with every change to `plugin/`.
+- **Anthropic's plugin directory**, managed at [claude.ai/directory/manage](https://claude.ai/directory/manage). It follows the branch or tag given when the plugin was submitted, scans each new commit there, and a new version goes live once it passes (a reviewer reads versions that are held). The listing's icon is fixed by the first submission.
+
+Before pushing a change to the plugin:
+
+```sh
+claude plugin validate ./plugin --profile directory --strict   # what the directory checks, as far as the CLI knows
+claude plugin validate . --strict                              # the marketplace file
+python3 -I Tests/plugin_test.py build/Wink.app                 # the launcher, with stand-ins and with a real Wink
+```
+
+The launcher and the installer pin Wink's Developer ID team (`PVCW4PP6LW`). If releases are ever signed by another team, ship a plugin that accepts both teams before the first such release.
+
+After each Wink release, run the plugin's installer once on a Mac without Wink (`sh plugin/skills/setup/scripts/install-wink.sh`): it downloads the new `Wink.dmg` from the public link and checks it the way a new user's Mac will. If the DMG's size changed a lot, correct the "about 110 MB" it prints.
+
 ## The update signing key
 
 Sparkle verifies every update with the EdDSA public key in `Resources/Info.plist.in` (`SUPublicEDKey`). `release.sh` signs with the private key in the login Keychain item **Wink update signing key** (account `wink-sparkle`), which `security` reads without a prompt. Sparkle's own copy is under account `wink-browser`. Keep a backup somewhere safe, such as a password manager:

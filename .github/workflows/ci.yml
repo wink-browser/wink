@@ -37,6 +37,8 @@ jobs:
         run: make test
       - name: Agents drive a headless Wink
         run: python3 -I Tests/agent_e2e.py build/Wink.app exported-tests
+      - name: The Claude plugin starts Wink
+        run: python3 -I Tests/plugin_test.py build/Wink.app
       - name: Keep the tests Wink exported
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -67,6 +69,28 @@ jobs:
           (cd Tests/fixtures && python3 -m http.server 8765 --bind 127.0.0.1 &)
           sleep 1
           npx playwright test --config Tests/playwright.config.ts
+
+  # The plugin's launcher is plain sh and awk, and also has to explain itself
+  # where Wink can't run. Linux has the shells and awks macOS doesn't.
+  plugin:
+    name: Claude plugin
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Shells and awks
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq busybox-static gawk mawk original-awk shellcheck
+      - name: Lint the scripts
+        run: shellcheck -s sh plugin/scripts/*.sh plugin/skills/*/scripts/*.sh
+      - name: The launcher under every shell and awk
+        run: |
+          for shell in "dash" "bash --posix" "busybox sh"; do
+            for awk in "mawk" "gawk" "busybox awk" "original-awk"; do
+              echo "::group::$shell with $awk"
+              WINK_TEST_SH="$shell" WINK_TEST_AWK="$awk" python3 -I Tests/plugin_test.py
+              echo "::endgroup::"
+            done
+          done
 
   secrets:
     name: Secret scan

@@ -60,6 +60,10 @@ Your name and optional photo stay on this Mac, in Wink's preferences and its pri
 
 If Claude Code is installed, Wink adds itself to Claude Code's MCP servers when it launches. It runs `claude mcp add --scope user wink`, which writes one entry to Claude Code's config. It reads Claude Code's config only to check that entry. Turn it off in Settings › Agents, or remove it with `claude mcp remove wink`, and Wink never adds it back. This sends nothing anywhere. An agent still can't browse until you allow it in Wink.
 
+With the [Wink plugin for Claude](../plugin) there is nothing to add: the plugin starts Wink's MCP program itself. Wink asks Claude Code whether it has the plugin (`claude plugin list`), and if it does, Wink leaves its own entry out, and removes it if it had added one, so Claude doesn't get every tool twice.
+
+The plugin sends nothing anywhere and collects nothing. Its launcher only looks for Wink on your Mac and checks its signature. Its installer runs when you ask Claude to install Wink: it downloads `Wink.dmg` from github.com/wink-browser/releases, checks it (SHA-256, Wink's Developer ID, Apple's notarization), copies it to Applications, and sets one preference of Wink's (`claudeCode.link`), which tells Wink not to add itself to Claude Code as well.
+
 Agents only see what you allow.
 
 While an agent uses a tab, Wink keeps the details of that tab's network requests (headers and bodies, up to 400 requests) in memory so the agent can debug with them. Cookie and authorization headers are never shown, and nothing is written to disk or sent anywhere. Agents can attach files to pages only with your OK (except on localhost), and never from hidden folders, `~/Library` or system folders. Agents see cookie and storage values only on localhost; elsewhere they see names, and changing or clearing them needs your OK. PDFs and recordings an agent makes are saved in your Downloads folder and nowhere else. See [Agents](AGENTS.md#consent-and-visibility) for the full consent model: own tabs only, isolated profile, protected sites, hidden sensitive fields, and an always-visible Stop.

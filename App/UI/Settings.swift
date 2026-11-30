@@ -294,9 +294,10 @@ struct ClaudeCodeLinkRow: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
             Toggle("Claude Code can browse with Wink", isOn: Binding(
-                get: { link.status == .connected },
+                get: { link.status == .connected || link.status == .plugin },
                 set: { $0 ? link.connect() : link.disconnect() }))
-                .disabled(link.busy || link.status == .notInstalled || !WinkSettings.shared.mcpServerEnabled)
+                .disabled(link.busy || link.status == .notInstalled || link.status == .plugin
+                          || !WinkSettings.shared.mcpServerEnabled)
             HStack(spacing: 8) {
                 Text(detail)
                 Spacer(minLength: 0)
@@ -306,12 +307,16 @@ struct ClaudeCodeLinkRow: View {
             .font(.caption)
             .foregroundStyle(.secondary)
         }
-        .onAppear { link.refresh() }
+        .onAppear {
+            link.refresh()
+            link.refreshPlugin()
+        }
     }
 
     private var detail: String {
         switch link.status {
         case .connected: "In Claude Code's MCP servers, for every project. Try “open localhost:3000 in Wink”."
+        case .plugin: "Through the Wink plugin for Claude. Manage it with /plugin in Claude Code."
         case .otherCopy(let path): "Claude Code uses the Wink at \((path as NSString).deletingLastPathComponent.replacingOccurrences(of: "/Contents/MacOS", with: "")). Turn on to use this one."
         case .notInstalled: "Install Claude Code and Wink connects to it by itself."
         case .notConnected, .unknown: "Off. Turn on to add Wink to Claude Code's MCP servers."

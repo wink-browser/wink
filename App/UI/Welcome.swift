@@ -173,20 +173,26 @@ private struct WelcomeCard: View {
         }
     }
 
+    private var claudeCodeLinked: Bool {
+        ClaudeCodeLink.shared.status == .connected || ClaudeCodeLink.shared.status == .plugin
+    }
+
     private var agents: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text("I'm one ⌘J away.")
                 .font(.system(size: 26, weight: .semibold))
             Text("Ask me about any page, or give me a task, and I'll do it right beside you."
-                 + (ClaudeCodeLink.shared.status == .connected ? "" : " Claude Code can drive Wink too."))
+                 + (claudeCodeLinked ? "" : " Claude Code can drive Wink too."))
                 .font(.system(size: 15))
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
-            if ClaudeCodeLink.shared.status == .connected {
+            if claudeCodeLinked {
                 VStack(alignment: .leading, spacing: 4) {
                     Label("Claude Code can browse with Wink", systemImage: "checkmark.circle.fill")
                         .font(.system(size: 14, weight: .medium))
-                    Text("Wink added itself to Claude Code. Ask it to “open localhost:3000 in Wink”; Wink asks you before it browses. Turn this off in Settings › Agents.")
+                    Text(ClaudeCodeLink.shared.status == .plugin
+                         ? "Claude Code has the Wink plugin. Ask it to “open localhost:3000 in Wink”; Wink asks you before it browses."
+                         : "Wink added itself to Claude Code. Ask it to “open localhost:3000 in Wink”; Wink asks you before it browses. Turn this off in Settings › Agents.")
                         .font(.system(size: 13))
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
