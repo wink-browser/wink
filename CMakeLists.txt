@@ -11,6 +11,40 @@ cmake_minimum_required(VERSION 3.29)
 # not enable the OBJCXX language) so CEF's wrapper and our engine share flags.
 
 set(CMAKE_OSX_DEPLOYMENT_TARGET "14.0" CACHE STRING "Minimum macOS version")
+
+# Toolchain workaround: from the macOS 27 SDK on, SwiftUI's @State is a macro
+# (StateMacro), and the compiler plugin that expands it, SwiftUIMacros, ships
+# with Xcode only. With the Command Line Tools alone, every view with @State
+# fails with "plugin for module 'SwiftUIMacros' not found". The tools also
+# carry the previous SDK, where @State is a property wrapper, so build against
+# that one. (Decided before project(), which fixes the SDK.)
+if(NOT CMAKE_OSX_SYSROOT AND NOT DEFINED ENV{SDKROOT})
+  execute_process(COMMAND xcode-select -p OUTPUT_VARIABLE _tools OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+  set(_swiftui "System/Library/Frameworks/SwiftUICore.framework/Modules/SwiftUICore.swiftmodule/arm64e-apple-macos.swiftinterface")
+  if(EXISTS "${_tools}/SDKs/MacOSX.sdk/${_swiftui}"
+     AND NOT EXISTS "${_tools}/usr/lib/swift/host/plugins/libSwiftUIMacros.dylib")
+    file(STRINGS "${_tools}/SDKs/MacOSX.sdk/${_swiftui}" _needs_plugin REGEX "StateMacro" LIMIT_COUNT 1)
+    if(_needs_plugin)
+      file(GLOB _sdks "${_tools}/SDKs/MacOSX[0-9]*.sdk")
+      list(SORT _sdks COMPARE NATURAL ORDER DESCENDING)
+      foreach(_sdk IN LISTS _sdks)
+        set(_uses_plugin "")
+        if(EXISTS "${_sdk}/${_swiftui}")
+          file(STRINGS "${_sdk}/${_swiftui}" _uses_plugin REGEX "StateMacro" LIMIT_COUNT 1)
+        endif()
+        if(NOT _uses_plugin)
+          set(CMAKE_OSX_SYSROOT "${_sdk}" CACHE PATH "macOS SDK")
+          message(STATUS "Swift: no SwiftUIMacros plugin without Xcode, building against ${_sdk}")
+          break()
+        endif()
+      endforeach()
+      if(NOT CMAKE_OSX_SYSROOT)
+        message(WARNING "This macOS SDK needs Xcode to build SwiftUI code (the SwiftUIMacros plugin). Install Xcode and select it with xcode-select.")
+      endif()
+    endif()
+  endif()
+endif()
+
 project(Wink VERSION 0.8.5 LANGUAGES C CXX Swift)
 
 if(NOT APPLE)
