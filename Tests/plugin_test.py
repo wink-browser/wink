@@ -140,12 +140,18 @@ def executable(path, text):
     os.chmod(path, 0o755)
 
 
+# uname and awk are named in full too: a shell like busybox runs its own
+# uname and awk whatever PATH says.
 patched = launcher
-for real, stand_in in (("/Applications/Wink.app \"${HOME", sandbox + "/Applications/Wink.app \"${HOME"),
-                       ("/usr/bin/codesign", bin_dir + "/codesign"),
-                       ("/usr/sbin/sysctl", bin_dir + "/sysctl"),
-                       ("/usr/bin/sw_vers", bin_dir + "/sw_vers")):
-    check(f"the launcher uses {real.split(' ')[0]}", patched.count(real) == 1, patched.count(real))
+stand_ins = [("/Applications/Wink.app \"${HOME", sandbox + "/Applications/Wink.app \"${HOME"),
+             ("/usr/bin/codesign", bin_dir + "/codesign"),
+             ("/usr/sbin/sysctl", bin_dir + "/sysctl"),
+             ("/usr/bin/sw_vers", bin_dir + "/sw_vers"),
+             ("$(uname -s ", "$(" + bin_dir + "/uname -s ")]
+if AWK:
+    stand_ins.append(("LC_ALL=C awk '", "LC_ALL=C " + bin_dir + "/awk '"))
+for real, stand_in in stand_ins:
+    check(f"the launcher has {real.strip()} once, for the test to replace", patched.count(real) == 1, patched.count(real))
     patched = patched.replace(real, stand_in)
 executable(os.path.join(sandbox, "wink-mcp.sh"), patched)
 
