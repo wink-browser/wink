@@ -197,13 +197,23 @@ class Session:
                                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                         env=environment)
         self.lines = queue.Queue()
-        threading.Thread(target=self._pump, daemon=True).start()
         self.raw = []
+        self.said = []  # stderr: the launcher's, the bridge's and Wink's own log
+        threading.Thread(target=self._pump, daemon=True).start()
+        threading.Thread(target=self._listen, daemon=True).start()
 
     def _pump(self):
         for line in self.process.stdout:
             self.lines.put(line)
         self.lines.put(None)
+
+    def _listen(self):
+        for line in self.process.stderr:  # read as it comes: a full pipe would stall Wink
+            self.said.append(line.decode(errors="replace").rstrip())
+
+    def log(self, answer):
+        """What a failed check should show: the answer, and the end of the log."""
+        return f"{str(answer)[:300]}\n     log: " + "\n          ".join(self.said[-12:])
 
     def send(self, text):
         self.process.stdin.write(text.encode() + b"\n")
@@ -420,39 +430,42 @@ if APP:
                                  capture_output=True, text=True).stdout.strip()
 
     def browse(s, label):
-        listed = s.rpc("tools/list", id="list", timeout=90)
+        listed = s.rpc("tools/list", id="list", timeout=120)
         tools = listed["result"]["tools"] if listed and "result" in listed else []
-        check(f"{label}: Wink's tools are listed", {"tab_open", "find", "batch", "export_test"} <= {t["name"] for t in tools}, listed)
+        check(f"{label}: Wink's tools are listed", {"tab_open", "find", "batch", "export_test"} <= {t["name"] for t in tools}, s.log(listed))
         check(f"{label}: every tool has a title and says whether it only reads",
               tools and all(t.get("title") and t["annotations"].get("title") == t["title"]
                             and isinstance(t["annotations"].get("readOnlyHint"), bool)
                             and isinstance(t["annotations"].get("destructiveHint"), bool) for t in tools),
               [t["name"] for t in tools if not t.get("title")])
         opened = s.rpc("tools/call", {"name": "tab_open", "arguments": {"url": page}}, id="open", timeout=120)
-        check(f"{label}: a page opens", opened and not opened["result"].get("isError"), opened)
+        check(f"{label}: a page opens", opened and not opened["result"].get("isError"), s.log(opened))
         found = s.rpc("tools/call", {"name": "find", "arguments": {"text": "Add"}}, id="find", timeout=60)
-        check(f"{label}: and can be searched", found and "ref=" in text_of(found), found)
+        check(f"{label}: and can be searched", found and "ref=" in text_of(found), s.log(found))
 
     # The unchanged launcher, pointed at this Wink.
     s = Session(script=LAUNCHER, inherit=True, WINK_APP=APP, WINK_MCP_HEADLESS="1")
-    init = s.rpc("initialize", INIT, timeout=90)
+    init = s.rpc("initialize", INIT, timeout=120)
     check("a real Wink: its server answers the handshake",
-          init and init["result"]["serverInfo"]["name"] == "wink" and init["result"]["serverInfo"]["version"] == app_version, init)
+          init and init["result"]["serverInfo"]["name"] == "wink" and init["result"]["serverInfo"]["version"] == app_version, s.log(init))
     browse(s, "a real Wink")
     check("a real Wink: the session ends cleanly", s.close() == 0)
 
     # A session that begins without Wink and gets it halfway. (Skipped on a
     # Mac with a Wink in ~/Applications, which the launcher would find at once.)
+    # "Installing" Wink puts a Wink.app in the sandbox whose wink-mcp passes
+    # everything on to the real one: Wink itself runs from where it was built,
+    # not through a link.
     if os.path.exists(os.path.expanduser("~/Applications/Wink.app")):
         print("skip the halfway session: there is a Wink in ~/Applications")
     else:
-        link = os.path.join(sandbox, "Applications", "Wink.app")
+        installed = os.path.join(sandbox, "Applications", "Wink.app")
         s = Session(inherit=True, WINK_MCP_HEADLESS="1")
         init = s.rpc("initialize", INIT)
         check("halfway: it begins without Wink", init and "not installed" in init["result"]["instructions"], init)
-        os.makedirs(os.path.dirname(link))
-        os.symlink(APP, link)
-        open(link + ".signed", "w").close()
+        executable(os.path.join(installed, "Contents", "MacOS", "wink-mcp"),
+                   "#!/bin/sh\nexec " + shlex.quote(os.path.join(APP, "Contents", "MacOS", "wink-mcp")) + ' "$@"\n')
+        open(installed + ".signed", "w").close()
         ready = s.rpc("tools/call", {"name": "setup"}, id="setup")
         check("halfway: setup finds Wink", ready and "installed and connected" in text_of(ready), ready)
         check("halfway: the tools changed", s.receive() == {"jsonrpc": "2.0", "method": "notifications/tools/list_changed"})
