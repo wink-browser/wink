@@ -1,6 +1,6 @@
 ---
 name: check
-description: Check a web page or a local web app in the Wink browser and report what is broken, covering console errors, failed requests, the phone layout and dark mode, and optionally keep a flow as a Playwright test. Use when the user runs /wink:check, or asks to check, smoke-test, sanity-check or QA a page or their web app with Wink.
+description: Check a web page or a local web app in the Wink browser and report what is broken, covering console errors, failed requests, the phone layout and dark mode, and optionally keep a flow as a Playwright test. Use when the user runs /wink-browser:check, or asks to check, smoke-test, sanity-check or QA a page or their web app with Wink.
 compatibility: Needs the Wink MCP server, which runs where Claude runs on the user's Mac (Claude Code, or Cowork in the desktop app).
 ---
 

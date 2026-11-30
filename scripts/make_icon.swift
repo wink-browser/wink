@@ -143,8 +143,9 @@ guard iconutil.terminationStatus == 0 else { exit(iconutil.terminationStatus) }
 
 // MARK: - The listing icon
 
+// 512 px is all a listing needs, and keeps the file small.
 if let listing {
-    let pixels = 1024
+    let pixels = 512
     let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: pixels, pixelsHigh: pixels, bitsPerSample: 8,
                                samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
                                bytesPerRow: 0, bitsPerPixel: 0)!
@@ -154,7 +155,7 @@ if let listing {
     NSGraphicsContext.current!.cgContext.draw(art, in: CGRect(x: 0, y: 0, width: pixels, height: pixels))
     NSGraphicsContext.restoreGraphicsState()
     let jpeg = ["jpg", "jpeg"].contains(listing.pathExtension.lowercased())
-    let data = jpeg ? rep.representation(using: .jpeg, properties: [.compressionFactor: 0.9])
+    let data = jpeg ? rep.representation(using: .jpeg, properties: [.compressionFactor: 0.85])
                     : rep.representation(using: .png, properties: [:])
     try data!.write(to: listing)
     print("✓ \(listing.path)")

@@ -25,7 +25,7 @@ To try your build next to your everyday Wink without touching its profile, build
 
 - Keep each pull request to one change, and explain what it does and why.
 - Build and run it. If you touch agent tools, drive them for real through `wink-mcp` (see `Tests/mcp_smoke.py`).
-- If you touch the Claude plugin (`plugin/`), run `python3 -I Tests/plugin_test.py build/Wink.app`. Its scripts are plain POSIX `sh`, with no dependencies beyond what every Mac has; keep them that way, and keep them readable: people read them before they trust them.
+- If you touch the Claude plugin (`plugin/`), run `python3 -I Tests/plugin_test.py build/Wink.app`. Its scripts need nothing beyond what every Mac has (the launcher is Perl, the setup scripts POSIX `sh`); keep them that way, and keep them readable: people read them before they trust them.
 - Changes to what Wink sends over the network, stores, or lets agents do must update [PRIVACY.md](docs/PRIVACY.md) or [AGENTS.md](docs/AGENTS.md) in the same pull request.
 - No new telemetry, ever. No new network requests unless the user asked for them.
 - CI must pass: it builds Wink, runs the tests and scans for secrets.

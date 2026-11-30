@@ -8,11 +8,11 @@ compatibility: Needs the Wink MCP server, which runs where Claude runs on the us
 
 Wink is the user's browser, and they watch you work in it: your cursor, each step, a Stop button. Its tools are built so that a task takes few round trips. A model turn costs seconds and a tool call costs milliseconds, so the fast way is always the one with fewer calls.
 
-The tools are named `mcp__plugin_wink_wink__<tool>`, or `mcp__wink__<tool>` when Wink added itself to Claude Code directly. They are the same tools.
+The tools are named `mcp__plugin_wink-browser_wink__<tool>`, or `mcp__wink__<tool>` when Wink added itself to Claude Code directly. They are the same tools.
 
 ## If the tools aren't there
 
-- **Only a `setup` tool:** Wink isn't installed, or was installed after this session began. Call `setup` and follow what it says (/wink:setup installs Wink).
+- **Only a `setup` tool:** Wink isn't installed, or was installed after this session began. Call `setup` and follow what it says (/wink-browser:setup installs Wink).
 - **No Wink tools at all:** this app doesn't start local MCP servers (a chat on claude.ai, for one). Say that Wink works from Claude Code or Cowork on the user's Mac. Don't pretend to browse.
 
 ## The loop

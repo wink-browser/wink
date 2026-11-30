@@ -52,9 +52,9 @@ Bump `version` and `notes`, replace `sparkle`, commit, and deploy with `vercel d
 
 ## The Claude plugin
 
-The plugin in `plugin/` has its own version, in `plugin/.claude-plugin/plugin.json` and again as `VERSION` in `plugin/scripts/wink-mcp.sh` (a test keeps the two equal). People get it from two places, and both read this repository:
+The plugin in `plugin/` (`wink-browser`) has its own version, in `plugin/.claude-plugin/plugin.json` and again as `$VERSION` in `plugin/scripts/wink-mcp.pl` (a test keeps the two equal). People get it from two places, and both read this repository:
 
-- **This repository as a marketplace** (`.claude-plugin/marketplace.json`): `/plugin install wink --marketplace wink-browser/wink` installs what is on `main`. Claude Code offers an update when the version changes, so raise it with every change to `plugin/`.
+- **This repository as a marketplace** (`.claude-plugin/marketplace.json`): `/plugin install wink-browser --marketplace wink-browser/wink` installs what is on `main`. Claude Code offers an update when the version changes, so raise it with every change to `plugin/`.
 - **Anthropic's plugin directory**, managed at [claude.ai/directory/manage](https://claude.ai/directory/manage). It follows the branch or tag given when the plugin was submitted, scans each new commit there, and a new version goes live once it passes (a reviewer reads versions that are held). The listing's icon is fixed by the first submission.
 
 Before pushing a change to the plugin:

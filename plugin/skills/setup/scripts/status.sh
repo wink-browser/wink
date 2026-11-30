@@ -1,5 +1,5 @@
 #!/bin/sh
-# Says where Wink stands on this Mac, for /wink:setup. It only looks: at the
+# Says where Wink stands on this Mac, for /wink-browser:setup. It only looks: at the
 # Mac, at the Wink app and its signature, at whether Wink is running, and at
 # whether Claude Code also has a "wink" MCP server of its own (it asks the
 # claude command; it does not read Claude's files).

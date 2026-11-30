@@ -1,6 +1,6 @@
 #!/bin/sh
 # Installs Wink, the browser the Wink plugin drives, from its official release.
-# /wink:setup runs this once you have said yes. In full, it:
+# /wink-browser:setup runs this once you have said yes. In full, it:
 #
 #   1. Downloads Wink.dmg and Wink.dmg.sha256 from the latest release at
 #      github.com/wink-browser/releases, into a temporary folder.

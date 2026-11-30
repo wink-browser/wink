@@ -8,19 +8,19 @@ Give Claude a real browser on your Mac, and watch it work.
 
 - A Mac with Apple silicon, on macOS 14 or later.
 - Claude Code, or Cowork in the Claude desktop app. Wink's tools run on your own Mac, so they aren't available in a chat on claude.ai.
-- The Wink app. It is free, and `/wink:setup` installs it for you.
+- The Wink app. It is free, and `/wink-browser:setup` installs it for you.
 
 ## Install
 
 In Claude Code:
 
 ```
-/plugin install wink --marketplace wink-browser/wink
+/plugin install wink-browser --marketplace wink-browser/wink
 ```
 
-Or add the marketplace first with `/plugin marketplace add wink-browser/wink`, then `/plugin install wink@wink-browser`. In the Claude desktop app, choose **Customize > Plugins > Add > Add marketplace** and enter `https://github.com/wink-browser/wink`.
+Or add the marketplace first with `/plugin marketplace add wink-browser/wink`, then `/plugin install wink-browser@wink-browser`. In the Claude desktop app, choose **Customize > Plugins > Add > Add marketplace** and enter `https://github.com/wink-browser/wink`.
 
-Then run `/wink:setup`. If Wink isn't on your Mac yet, Claude says what it is about to download and installs it once you agree. You can also [download Wink](https://wink.minnebo.ai/download) yourself and drag it to Applications.
+Then run `/wink-browser:setup`. If Wink isn't on your Mac yet, Claude says what it is about to download and installs it once you agree. You can also [download Wink](https://wink.minnebo.ai/download) yourself and drag it to Applications.
 
 ## Use it
 
@@ -31,18 +31,18 @@ Ask in your own words. Wink opens by itself, and the first time it asks whether 
 - "Go through the checkout on staging with the test card, then save what you did as a Playwright test."
 - "Find the three most recent posts about MCP on Hacker News and summarize the discussion."
 
-`/wink:check <url>` runs a quick pass over a page: console errors, failed requests, the phone layout and dark mode.
+`/wink-browser:check <url>` runs a quick pass over a page: console errors, failed requests, the phone layout and dark mode.
 
 ## What's inside
 
 - **Wink's MCP server**, with 37 browser tools: tabs and navigation, `find`, `snapshot` and `read_page` to look, `click`, `type`, `fill_form` and `batch` to act, and a web developer's workbench (console, network, mocks, storage, device emulation, PDF, video, traces, and `export_test`, which turns a session into a Playwright test). Each action reports what it changed, so tasks take few steps. The [agent docs](https://github.com/wink-browser/wink/blob/main/docs/AGENTS.md) list every tool.
-- **Three skills.** `browse` teaches Claude to use the tools in few steps. `check` (`/wink:check`) checks a page and reports what is broken. `setup` (`/wink:setup`) installs or repairs Wink.
+- **Three skills.** `browse` teaches Claude to use the tools in few steps. `check` (`/wink-browser:check`) checks a page and reports what is broken. `setup` (`/wink-browser:setup`) installs or repairs Wink.
 
 ## What the plugin runs, and what it sends
 
 Nothing leaves your Mac because of this plugin. It collects no data, has no account and uses no analytics.
 
-- **`scripts/wink-mcp.sh`** starts with each Claude session. It looks for Wink in `/Applications` and `~/Applications`, checks that Wink's `wink-mcp` program is signed with Wink's Developer ID (team PVCW4PP6LW), and hands over to it. That program talks to the browser over a Unix socket only you can reach; no network port is opened. While Wink isn't installed, the script answers Claude itself with one tool, `setup`, that explains how to get it. The script opens no connection and writes no file.
+- **`scripts/wink-mcp.pl`** starts with each Claude session, run by the Perl that comes with macOS. It looks for Wink in `/Applications` and `~/Applications`, checks that Wink's `wink-mcp` program is signed with Wink's Developer ID (team PVCW4PP6LW), and hands over to it. That program talks to the browser over a Unix socket only you can reach; no network port is opened. While Wink isn't installed, the script answers Claude itself with one tool, `setup`, that explains how to get it. The script opens no connection and writes no file.
 - **`skills/setup/scripts/install-wink.sh`** runs only when you ask Claude to install Wink. It downloads `Wink.dmg` from [github.com/wink-browser/releases](https://github.com/wink-browser/releases), checks its SHA-256, its Developer ID and Apple's notarization, copies the app to Applications, and sets one preference of Wink's so it doesn't also add itself to Claude Code. It asks for no password.
 - **`skills/setup/scripts/status.sh`** only reads: the Mac's model and system version, Wink's version and signature, and whether Claude Code has a second Wink connection.
 
@@ -56,7 +56,7 @@ Set `WINK_MCP_HEADLESS=1` in the environment Claude starts from, and each sessio
 
 ## If something is off
 
-- **Claude only has a `setup` tool.** Wink isn't installed, or was installed after the session began. Run `/wink:setup`.
+- **Claude only has a `setup` tool.** Wink isn't installed, or was installed after the session began. Run `/wink-browser:setup`.
 - **Every Wink tool appears twice.** Wink can also add itself to Claude Code as an MCP server of its own; it does when you install it by hand. With the plugin, one connection is enough: remove the other with `claude mcp remove --scope user wink`. Wink won't add it back.
 - **"Couldn't open Wink".** Open Wink once and check Settings › Agents › Let agents connect.
 - **Not on a Mac?** Wink runs on macOS only. On other systems the plugin says so and does nothing else.

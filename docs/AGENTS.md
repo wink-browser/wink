@@ -21,18 +21,20 @@ The bridge is built to stay installed in every agent:
 
 [`plugin/`](../plugin) is the Wink plugin for Claude: the way to share Wink's MCP server with people who don't have Wink yet. It holds no browser, only:
 
-- **A launcher**, `scripts/wink-mcp.sh`, which Claude starts as the plugin's MCP server. It looks for Wink in `/Applications` and `~/Applications`, checks that the bridge inside is signed with Wink's Developer ID (`codesign --verify` against team `PVCW4PP6LW`), and replaces itself with it (`exec`). From then on the session is exactly the one described above.
-- **Three skills.** `browse` teaches the loop below (look cheaply, act by ref, read the Changes, batch what you know). `check` (`/wink:check`) checks a page and reports what is broken. `setup` (`/wink:setup`) installs or repairs Wink.
+- **A launcher**, `scripts/wink-mcp.pl`, which Claude starts as the plugin's MCP server, with the Perl every Mac has. It looks for Wink in `/Applications` and `~/Applications`, checks that the bridge inside is signed with Wink's Developer ID (`codesign --verify` against team `PVCW4PP6LW`), and replaces itself with it (`exec`). From then on the session is exactly the one described above.
+- **Three skills.** `browse` teaches the loop below (look cheaply, act by ref, read the Changes, batch what you know). `check` (`/wink-browser:check`) checks a page and reports what is broken. `setup` (`/wink-browser:setup`) installs or repairs Wink.
 
 ```
-/plugin install wink --marketplace wink-browser/wink
+/plugin install wink-browser --marketplace wink-browser/wink
 ```
 
-Without Wink, the launcher is a tiny MCP server of its own, in shell and awk: it offers one tool, `setup`, which says how to get Wink, or why Wink can't run here (another system, an Intel Mac, a Wink that Wink's developer didn't sign). `/wink:setup` then runs the plugin's installer once the user agrees: it downloads `Wink.dmg` from the public releases, checks its SHA-256, its Developer ID and Apple's notarization, and copies the app to Applications. The next call to `setup` finds Wink, tells the client its tools changed (`notifications/tools/list_changed`), and hands the open session to the real bridge: first the client's own `initialize`, without its id, so Wink knows who is connecting and nothing is answered twice, then everything that follows. No restart is needed.
+Without Wink, the launcher is a tiny MCP server of its own: it offers one tool, `setup`, which says how to get Wink, or why Wink can't run here (another system, an Intel Mac, a Wink that Wink's developer didn't sign). `/wink-browser:setup` then runs the plugin's installer once the user agrees: it downloads `Wink.dmg` from the public releases, checks its SHA-256, its Developer ID and Apple's notarization, and copies the app to Applications. The next call to `setup` finds Wink, tells the client its tools changed (`notifications/tools/list_changed`), and hands the open session to the real bridge: first the client's own `initialize`, without its id, so Wink knows who is connecting and nothing is answered twice, then everything that follows. No restart is needed.
 
 Two settings, read from the environment Claude starts in: `WINK_MCP_HEADLESS=1` gives each session a private, headless Wink (the launcher passes `--headless`), and `WINK_APP=/path/to/Wink.app` uses a build of your own, without the signature check.
 
-`Tests/plugin_test.py` covers the launcher: against stand-ins on any system (CI runs it on Linux under several shells and awks), and against a real Wink on macOS.
+`Tests/plugin_test.py` covers the launcher: against stand-ins on any system (CI runs it on Linux too), and against a real Wink on macOS.
+
+The launcher is a Perl script and not a shell script because of Anthropic's plugin directory: it refuses a plugin whose shell script works out at run time what to start, and passes a script in another language on to a reviewer. Perl ships with macOS, so the plugin still needs nothing installed.
 
 ### Claude Code without the plugin
 
