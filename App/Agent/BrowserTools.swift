@@ -15,6 +15,15 @@ struct AgentToolDefinition {
     }
 }
 
+extension AgentToolDefinition {
+    /// The name people see for the tool in a client's list (MCP `title`).
+    @MainActor var title: String { BrowserTools.titles[name] ?? name }
+
+    /// Whether the tool can change or remove something for good (MCP
+    /// `destructiveHint`).
+    @MainActor var destructive: Bool { !readOnly && BrowserTools.destructive.contains(name) }
+}
+
 enum AgentToolContent {
     case text(String)
     case image(Data, mimeType: String)
@@ -249,6 +258,32 @@ enum BrowserTools {
                            "expect": ["type": "array", "items": expectSchema, "description": "Checks to end the test with."],
                            "tab_id": tabID],
               required: [], readOnly: true),
+    ]
+
+    /// What people see for each tool in a client's list.
+    static let titles: [String: String] = [
+        "tabs_list": "List tabs", "get_active_tab": "Use the current tab", "tab_open": "Open a tab",
+        "tab_close": "Close a tab", "tab_focus": "Show a tab", "navigate": "Go to a URL", "go_back": "Go back",
+        "go_forward": "Go forward", "reload": "Reload", "find": "Find on the page", "snapshot": "Outline the page",
+        "read_page": "Read the page", "screenshot": "Take a screenshot", "click": "Click", "type": "Type",
+        "fill_form": "Fill in a form", "press_key": "Press a key", "select_option": "Choose an option",
+        "hover": "Hover", "drag": "Drag and drop", "upload_file": "Attach files", "scroll": "Scroll",
+        "batch": "Run several steps", "wait_for": "Wait for something", "handle_dialog": "Answer a dialog",
+        "get_selection": "Read the selection", "console_logs": "Read the console",
+        "network_requests": "List network requests", "evaluate": "Run JavaScript", "emulate": "Emulate a device",
+        "mock_network": "Mock the network", "storage": "Cookies and storage", "save_pdf": "Save as PDF",
+        "record": "Record a video", "verify": "Check the page", "trace": "Record a trace",
+        "export_test": "Export a Playwright test", "approve": "Approve a tool call",
+    ]
+
+    /// The tools that can change or remove something for good: closing a tab,
+    /// and everything that acts on a page, where a click or a key press may
+    /// send, buy or delete. The other tools that aren't read-only navigate,
+    /// change only how the agent's own tab looks or what it is served, or add
+    /// something (a tab, a file in Downloads).
+    static let destructive: Set<String> = [
+        "tab_close", "click", "type", "fill_form", "press_key", "select_option", "drag", "upload_file",
+        "handle_dialog", "batch", "evaluate", "storage",
     ]
 
     /// Permission hook for Claude Code sessions launched by Wink

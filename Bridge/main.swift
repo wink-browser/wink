@@ -41,6 +41,34 @@ func installedSocketPath() -> String {
     return home + "/Library/Application Support/\(folder)/run/mcp.sock"
 }
 
+/// Anything but the options below is a mistake worth stopping for: with a
+/// misspelt --headless, an agent meant for a private browser would get the
+/// user's own.
+let usage = """
+    wink-mcp: the MCP server of the Wink browser, over stdio.
+
+      wink-mcp              drive the user's Wink (it opens on the first tool call)
+      wink-mcp --headless   drive a private, invisible Wink with a throwaway profile
+      wink-mcp --version    print Wink's version
+
+    """
+for argument in CommandLine.arguments.dropFirst() {
+    switch argument {
+    case "--headless":
+        continue
+    case "--version":
+        print("wink-mcp \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?")")
+        exit(0)
+    case "--help", "-h":
+        print(usage, terminator: "")
+        exit(0)
+    default:
+        log("unknown option \(argument)")
+        FileHandle.standardError.write(Data(usage.utf8))
+        exit(2)
+    }
+}
+
 let headless = CommandLine.arguments.contains("--headless")
 
 /// The private instance's folder (profile, socket), made 0700 by mkdtemp.
@@ -60,8 +88,8 @@ func socketPath() -> String {
 let path = socketPath()
 /// What Wink last said about itself (see MCPServer.writeHandshake). A headless
 /// session borrows the installed Wink's, so it too starts without opening Wink.
-let handshakeFile = (headless ? installedSocketPath() : path as NSString as String)
-    .replacingOccurrences(of: "/mcp.sock", with: "/mcp-server.json")
+let handshakeFile = URL(fileURLWithPath: headless ? installedSocketPath() : path)
+    .deletingLastPathComponent().appendingPathComponent("mcp-server.json").path
 
 /// The private headless Wink, while it runs.
 nonisolated(unsafe) var headlessPID: pid_t = 0
@@ -472,16 +500,28 @@ final class Bridge: @unchecked Sendable {
     // MARK: Handshake file
 
     /// The tools as Wink described them last time, if that was this very
-    /// version (after an update, or for a headless session borrowing the
-    /// installed Wink's file, an older list would hide new tools).
+    /// build of this very version. After an update, or when the file was
+    /// written by another copy of Wink (a headless session borrows the
+    /// installed Wink's file, and a development build shares its version
+    /// number with a release), the list could be another build's.
     static func handshake() -> [String: Any]? {
         guard let data = FileManager.default.contents(atPath: handshakeFile),
               let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
               let info = object["serverInfo"] as? [String: Any], object["tools"] != nil,
-              info["version"] as? String == Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String
+              info["version"] as? String == Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String,
+              let build = buildStamp, object["build"] as? String == build
         else { return nil }
         return object
     }
+
+    /// Which build of Wink this bridge belongs to: the size and date of the
+    /// app's executable beside it, as Wink itself notes them in the handshake
+    /// file (MCPSessionController.buildStamp).
+    static let buildStamp: String? = {
+        var info = stat()
+        guard let appBundlePath, stat(appBundlePath + "/Contents/MacOS/Wink", &info) == 0 else { return nil }
+        return "\(info.st_size)-\(info.st_mtimespec.tv_sec)"
+    }()
 
     static func initializeResult(_ handshake: [String: Any], requested: String?) -> [String: Any] {
         let supported = handshake["protocolVersions"] as? [String] ?? ["2025-06-18"]
