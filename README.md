@@ -64,10 +64,10 @@ Wink is a native Mac browser (AppKit and SwiftUI) on the Chromium engine. Agents
 - **From Claude Code, with the plugin.** Wink has a [plugin for Claude](plugin): the browser tools, plus skills that teach Claude to use them well.
 
   ```
-  /plugin install wink --marketplace wink-browser/wink
+  /plugin install wink-browser --marketplace wink-browser/wink
   ```
 
-  Then run `/wink:setup`. Claude says what it is about to download, and installs the signed, notarized Wink app once you agree.
+  Then run `/wink-browser:setup`. Claude says what it is about to download, and installs the signed, notarized Wink app once you agree.
 
 - **By hand.** [Download Wink](https://wink.minnebo.ai/download) (signed and notarized), drag it to Applications and open it once. If [Claude Code](https://claude.com/claude-code) is on your Mac and doesn't have the plugin, Wink adds itself to Claude Code's MCP servers.
 

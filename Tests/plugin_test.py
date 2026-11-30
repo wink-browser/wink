@@ -3,12 +3,8 @@
 
     python3 -I Tests/plugin_test.py [path/to/Wink.app]
 
-Without an app, everything runs against stand-ins, on any system with sh and
-awk. CI runs it on Linux under several shells and awks:
-
-    WINK_TEST_SH="busybox sh" WINK_TEST_AWK="mawk" python3 -I Tests/plugin_test.py
-
-With an app (macOS), the launcher also starts that Wink, private and invisible,
+Without an app, everything runs against stand-ins, on any system with Perl
+(WINK_TEST_PERL names another one than the first on PATH). With an app (macOS), the launcher also starts that Wink, private and invisible,
 and an agent session goes through it: straight away, and after a session that
 began without Wink.
 """
@@ -28,10 +24,9 @@ import threading
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PLUGIN = os.path.join(ROOT, "plugin")
-LAUNCHER = os.path.join(PLUGIN, "scripts", "wink-mcp.sh")
+LAUNCHER = os.path.join(PLUGIN, "scripts", "wink-mcp.pl")
 APP = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else None
-SH = shlex.split(os.environ.get("WINK_TEST_SH", "sh"))
-AWK = os.environ.get("WINK_TEST_AWK")
+PERL = shlex.split(os.environ.get("WINK_TEST_PERL", "perl"))
 
 failures = []
 
@@ -54,17 +49,19 @@ marketplace = json.loads(read(os.path.join(ROOT, ".claude-plugin", "marketplace.
 servers = json.loads(read(os.path.join(PLUGIN, ".mcp.json")))["mcpServers"]
 launcher = read(LAUNCHER)
 
-check("the plugin is named wink", manifest["name"] == "wink", manifest.get("name"))
+check("the plugin is named wink-browser", manifest["name"] == "wink-browser", manifest.get("name"))
 for field in ("displayName", "version", "description", "author", "license", "homepage", "repository", "icon"):
     check(f"plugin.json has {field}", manifest.get(field), manifest)
 version = manifest["version"]
-check("the launcher reports the plugin's version", f"\nVERSION={version}\n" in launcher)
-entry = next((p for p in marketplace["plugins"] if p["name"] == "wink"), None)
+check("the launcher reports the plugin's version", f"\nmy $VERSION = '{version}';\n" in launcher)
+entry = next((p for p in marketplace["plugins"] if p["name"] == "wink-browser"), None)
+check("the marketplace knows the plugin's first name", marketplace.get("renames") == {"wink": "wink-browser"}, marketplace.get("renames"))
 check("the marketplace lists the plugin from ./plugin", entry and entry["source"] == "./plugin", marketplace)
 check("the marketplace entry and the plugin agree on the version",
       entry and entry.get("version", version) == version, entry)
-check("the MCP server runs the launcher with sh",
-      servers == {"wink": {"command": "sh", "args": ["${CLAUDE_PLUGIN_ROOT}/scripts/wink-mcp.sh"]}}, servers)
+check("the MCP server is the launcher, run by perl",
+      servers == {"wink": {"command": "perl", "args": ["${CLAUDE_PLUGIN_ROOT}/scripts/wink-mcp.pl"]}}, servers)
+check("the manifest has only fields the plugin directory takes from anyone", "network" not in manifest)
 
 
 def image_size(path):
@@ -96,7 +93,7 @@ check("no top-level bin/ (claude.ai and Cowork would refuse the plugin)", not os
 files = [os.path.join(folder, name) for folder, _, names in os.walk(PLUGIN) for name in names]
 check("at most 512 files", len(files) <= 512, len(files))
 IMAGES = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg")
-TEXT = (".md", ".json", ".sh", ".txt", "LICENSE")
+TEXT = (".md", ".json", ".sh", ".pl", ".txt", "LICENSE")
 for path in files:
     name = os.path.relpath(path, PLUGIN)
     if os.path.basename(path) in (".DS_Store", "Thumbs.db", "desktop.ini") or os.path.islink(path):
@@ -113,18 +110,18 @@ for skill in skills:
     check(f"skill {skill} has a name and a description",
           fields.get("name") == skill and len(fields.get("description", "")) > 40, fields)
 
-scripts = [path for path in files if path.endswith(".sh")]
+scripts = [path for path in files if path.endswith((".sh", ".pl"))]
 for path in scripts:
-    done = subprocess.run(SH + ["-n", path], capture_output=True, text=True)
+    done = subprocess.run((PERL + ["-c"] if path.endswith(".pl") else ["sh", "-n"]) + [path], capture_output=True, text=True)
     check(f"{os.path.relpath(path, PLUGIN)} parses", done.returncode == 0, done.stderr)
     check(f"{os.path.relpath(path, PLUGIN)} is executable", os.stat(path).st_mode & stat.S_IXUSR)
 
 
 # --- The launcher, against stand-ins --------------------------------------------
 #
-# A copy of the launcher looks in a sandbox instead of /Applications, and asks
-# stand-ins for codesign, sysctl and sw_vers. Everything else is the script as
-# it ships.
+# A copy of the launcher looks in a sandbox instead of /Applications, asks
+# stand-ins for codesign and sysctl, and takes the kind of machine it is on
+# from the test. Everything else is the script as it ships.
 
 sandbox = tempfile.mkdtemp(prefix="wink-plugin-")
 bin_dir = os.path.join(sandbox, "bin")
@@ -140,30 +137,22 @@ def executable(path, text):
     os.chmod(path, 0o755)
 
 
-# uname and awk are named in full too: a shell like busybox runs its own
-# uname and awk whatever PATH says.
 patched = launcher
-stand_ins = [("/Applications/Wink.app \"${HOME", sandbox + "/Applications/Wink.app \"${HOME"),
-             ("/usr/bin/codesign", bin_dir + "/codesign"),
-             ("/usr/sbin/sysctl", bin_dir + "/sysctl"),
-             ("/usr/bin/sw_vers", bin_dir + "/sw_vers"),
-             ("$(uname -s ", "$(" + bin_dir + "/uname -s ")]
-if AWK:
-    stand_ins.append(("LC_ALL=C awk '", "LC_ALL=C " + bin_dir + "/awk '"))
-for real, stand_in in stand_ins:
-    check(f"the launcher has {real.strip()} once, for the test to replace", patched.count(real) == 1, patched.count(real))
+for real, stand_in in (("('/Applications/Wink.app', ", "('" + sandbox + "/Applications/Wink.app', "),
+                       ("'/usr/bin/codesign'", "'" + bin_dir + "/codesign'"),
+                       ("'/usr/sbin/sysctl'", "'" + bin_dir + "/sysctl'"),
+                       ("sub system_name    { $^O }", "sub system_name    { $ENV{FAKE_SYSTEM} // 'darwin' }"),
+                       ("sub darwin_version { ((POSIX::uname())[2] =~ /^(\\d+)/)[0] // 0 }",
+                        "sub darwin_version { $ENV{FAKE_DARWIN} // 24 }")):
+    check(f"the launcher has {real.split(' {')[0].strip()} once, for the test to replace", patched.count(real) == 1, patched.count(real))
     patched = patched.replace(real, stand_in)
-executable(os.path.join(sandbox, "wink-mcp.sh"), patched)
+executable(os.path.join(sandbox, "wink-mcp.pl"), patched)
 
 # "Signed by Wink" is a file beside the app: Wink.app.signed.
 executable(os.path.join(bin_dir, "codesign"),
            '#!/bin/sh\nfor last; do :; done\ncase $2 in -R=*PVCW4PP6LW*) ;; *) exit 2 ;; esac\n'
            '[ -e "${last%/Contents/MacOS/wink-mcp}.signed" ]\n')
-executable(os.path.join(bin_dir, "uname"), '#!/bin/sh\necho "${FAKE_SYSTEM:-Darwin}"\n')
 executable(os.path.join(bin_dir, "sysctl"), '#!/bin/sh\n[ "${FAKE_ARM64:-1}" = 1 ] || exit 1\necho 1\n')
-executable(os.path.join(bin_dir, "sw_vers"), '#!/bin/sh\necho "${FAKE_MACOS:-15.2}"\n')
-if AWK:
-    executable(os.path.join(bin_dir, "awk"), f'#!/bin/sh\nexec {AWK} "$@"\n')
 
 # A stand-in for Wink's own wink-mcp: it notes how it was started and all it
 # hears, and answers requests so a test can tell who replied.
@@ -194,12 +183,11 @@ class Session:
     """One MCP client talking to the launcher."""
 
     def __init__(self, script=None, args=(), inherit=False, **env):
-        environment = dict(os.environ) if inherit else {"HOME": home}
-        environment["PATH"] = bin_dir + os.pathsep + os.environ["PATH"]
+        environment = dict(os.environ) if inherit else {"HOME": home, "PATH": os.environ["PATH"]}
         for name in ("WINK_APP", "WINK_MCP_HEADLESS"):
             environment.pop(name, None)
         environment.update(env)
-        self.process = subprocess.Popen(SH + [script or os.path.join(sandbox, "wink-mcp.sh"), *args],
+        self.process = subprocess.Popen(PERL + [script or os.path.join(sandbox, "wink-mcp.pl"), *args],
                                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                         env=environment)
         self.lines = queue.Queue()
@@ -276,9 +264,10 @@ def text_of(message):
 # Wink isn't installed.
 s = Session()
 init = s.rpc("initialize", INIT)
-check("without Wink: the handshake answers", init and init["result"]["serverInfo"] == {"name": "wink", "title": "Wink Browser", "version": version}, init)
+check("without Wink: the handshake answers", init and init["result"]["serverInfo"] ==
+      {"name": "wink", "title": "Wink Browser", "version": version, "websiteUrl": "https://wink.minnebo.ai"}, init)
 check("without Wink: the protocol version is the client's", init and init["result"]["protocolVersion"] == "2025-06-18", init)
-check("without Wink: the instructions say so", init and "not installed" in init["result"]["instructions"], init)
+check("without Wink: the instructions say so", init and "isn't installed" in init["result"]["instructions"], init)
 check("without Wink: tools can change", init and init["result"]["capabilities"] == {"tools": {"listChanged": True}}, init)
 s.send('{"jsonrpc":"2.0","method":"notifications/initialized"}')
 check("a notification gets no answer", s.nothing())
@@ -289,10 +278,10 @@ check("setup has a title and says what it changes",
       tools and tools[0]["annotations"] == {"title": "Set up Wink", "readOnlyHint": True, "destructiveHint": False,
                                             "idempotentHint": True, "openWorldHint": False}, tools)
 called = s.rpc("tools/call", {"name": "setup", "arguments": {}}, id=3)
-check("setup says how to get Wink", called and "/wink:setup" in text_of(called) and "wink.minnebo.ai/download" in text_of(called)
+check("setup says how to get Wink", called and "/wink-browser:setup" in text_of(called) and "wink.minnebo.ai/download" in text_of(called)
       and called["result"]["isError"] is False, called)
 called = s.rpc("tools/call", {"name": "tab_open", "arguments": {"url": "https://example.com"}}, id=4)
-check("any other tool fails with the same explanation", called and called["result"]["isError"] is True and "not installed" in text_of(called), called)
+check("any other tool fails with the same explanation", called and called["result"]["isError"] is True and "isn't installed" in text_of(called), called)
 check("ping", s.rpc("ping", id=5) == {"jsonrpc": "2.0", "id": 5, "result": {}})
 check("resources and prompts are empty", s.rpc("resources/list", id=6)["result"] == {"resources": []}
       and s.rpc("prompts/list", id=7)["result"] == {"prompts": []})
@@ -313,7 +302,7 @@ tricky = 'id "with" \\ and , } ] {'
 s.send(json.dumps({"params": {"name": "setup", "arguments": {"id": 1, "method": "tools/list", "deep": [{"id": 2}]}},
                    "id": tricky, "method": "tools/call", "jsonrpc": "2.0"}))
 called = s.result(tricky)
-check("a string id comes back unchanged", called and called["id"] == tricky and "not installed" in text_of(called), called)
+check("a string id comes back unchanged", called and called["id"] == tricky and "isn't installed" in text_of(called), called)
 s.send('{"jsonrpc":"2.0","id":12,"method":"tools\\/list"}\r')
 listed = s.result(12)
 check("escaped slashes and CRLF line ends", listed and listed["result"]["tools"][0]["name"] == "setup", listed)
@@ -326,15 +315,15 @@ check("blank lines and junk are ignored", s.rpc("ping", id=14) == {"jsonrpc": "2
 s.close()
 
 # Why there is no Wink: the wrong system, an older macOS, an unsigned copy, a bad WINK_APP.
-for label, env, phrase in (("on Linux", {"FAKE_SYSTEM": "Linux"}, "Apple silicon"),
+for label, env, phrase in (("on Linux", {"FAKE_SYSTEM": "linux"}, "Apple silicon"),
                            ("on an Intel Mac", {"FAKE_ARM64": "0"}, "Apple silicon"),
-                           ("on macOS 13", {"FAKE_MACOS": "13.6.1"}, "macOS 14"),
+                           ("on macOS 13", {"FAKE_DARWIN": "22"}, "macOS 14"),
                            ("with WINK_APP pointing nowhere", {"WINK_APP": sandbox + "/nowhere/Wink.app"}, "WINK_APP")):
     s = Session(**env)
     init = s.rpc("initialize", INIT)
     called = s.rpc("tools/call", {"name": "setup"}, id=2)
     check(f"{label}: says why", init and phrase in init["result"]["instructions"] and phrase in text_of(called)
-          and "not installed on this Mac yet" not in text_of(called), called)
+          and "isn't installed on this Mac yet" not in text_of(called), called)
     s.close()
 
 unsigned = os.path.join(home, "Applications", "Wink.app")
@@ -342,7 +331,7 @@ install_fake(unsigned, signed=False)
 s = Session()
 init = s.rpc("initialize", INIT)
 called = s.rpc("tools/call", {"name": "setup"}, id=2)
-check("an unsigned Wink is not started", init and "not signed" in init["result"]["instructions"] and "PVCW4PP6LW" in text_of(called)
+check("an unsigned Wink is not started", init and "isn't signed" in init["result"]["instructions"] and "PVCW4PP6LW" in text_of(called)
       and heard(unsigned) == [], called)
 s.close()
 shutil.rmtree(os.path.join(home, "Applications"))
@@ -379,7 +368,7 @@ s.send(json.dumps({"method": "initialize", "params": INIT, "jsonrpc": "2.0", "id
 s.result(0)
 s.send('{"jsonrpc":"2.0","method":"notifications/initialized"}')
 s.rpc("tools/list", id=1)
-check("before: setup explains", "not installed" in text_of(s.rpc("tools/call", {"name": "setup"}, id=2)))
+check("before: setup explains", "isn't installed" in text_of(s.rpc("tools/call", {"name": "setup"}, id=2)))
 install_fake(app)
 s.send(json.dumps({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "setup"}}))
 ready = s.receive()
@@ -468,7 +457,7 @@ if APP:
         installed = os.path.join(sandbox, "Applications", "Wink.app")
         s = Session(inherit=True, WINK_MCP_HEADLESS="1")
         init = s.rpc("initialize", INIT)
-        check("halfway: it begins without Wink", init and "not installed" in init["result"]["instructions"], init)
+        check("halfway: it begins without Wink", init and "isn't installed" in init["result"]["instructions"], init)
         executable(os.path.join(installed, "Contents", "MacOS", "wink-mcp"),
                    "#!/bin/sh\nexec " + shlex.quote(os.path.join(APP, "Contents", "MacOS", "wink-mcp")) + ' "$@"\n')
         open(installed + ".signed", "w").close()

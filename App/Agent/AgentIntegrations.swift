@@ -295,11 +295,14 @@ final class ClaudeCodeLink {
         guard listing.status == 0, let data = listing.output.data(using: .utf8),
               let plugins = (try? JSONSerialization.jsonObject(with: data)) as? [[String: Any]] else { return false }
         return plugins.contains { plugin in
-            guard let id = plugin["id"] as? String, id.hasPrefix("wink@"), plugin["enabled"] as? Bool == true,
+            guard let id = plugin["id"] as? String, id.hasPrefix("wink-browser@") || id.hasPrefix("wink@"),
+                  plugin["enabled"] as? Bool == true,
                   ["user", "synced", "managed"].contains(plugin["scope"] as? String ?? ""),
-                  let folder = plugin["installPath"] as? String else { return false }
-            // Wink's own plugin, not another one that happens to be called wink.
-            return FileManager.default.fileExists(atPath: folder + "/scripts/wink-mcp.sh")
+                  let folder = plugin["installPath"] as? String,
+                  let servers = try? String(contentsOfFile: folder + "/.mcp.json", encoding: .utf8) else { return false }
+            // Wink's own plugin, with its MCP server: not another plugin of that
+            // name, and not an edition that only brings skills.
+            return servers.contains("wink-mcp")
         }
     }
 
