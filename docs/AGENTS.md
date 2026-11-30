@@ -13,8 +13,28 @@ Wink's MCP server listens on `~/Library/Application Support/Wink/run/mcp.sock`. 
 
 The bridge is built to stay installed in every agent:
 
-- **Lazy.** While Wink is closed, the bridge answers the handshake and the tool list from `run/mcp-server.json`, which Wink writes whenever its MCP server starts. An agent session that never browses never opens Wink; the first tool call does (`open -g`).
+- **Lazy.** While Wink is closed, the bridge answers the handshake and the tool list from `run/mcp-server.json`, which Wink writes whenever its MCP server starts. An agent session that never browses never opens Wink; the first tool call does (`open -g`). The bridge only trusts that file when its own build of Wink wrote it: the file names the version and the build, so a list from before an update, or from another copy of Wink, is never served.
 - **Resilient.** If Wink quits, restarts for an update or crashes, calls in flight get an error result instead of hanging, and the next call reopens Wink and replays the client's handshake. The agent keeps its tools for the rest of its session.
+- **Strict about its options.** `wink-mcp` takes `--headless`, `--version` and `--help`. Anything else stops it with an error, so a misspelt `--headless` can't hand an agent your own browser by mistake.
+
+### The Claude plugin
+
+[`plugin/`](../plugin) is the Wink plugin for Claude: the way to share Wink's MCP server with people who don't have Wink yet. It holds no browser, only:
+
+- **A launcher**, `scripts/wink-mcp.sh`, which Claude starts as the plugin's MCP server. It looks for Wink in `/Applications` and `~/Applications`, checks that the bridge inside is signed with Wink's Developer ID (`codesign --verify` against team `PVCW4PP6LW`), and replaces itself with it (`exec`). From then on the session is exactly the one described above.
+- **Three skills.** `browse` teaches the loop below (look cheaply, act by ref, read the Changes, batch what you know). `check` (`/wink:check`) checks a page and reports what is broken. `setup` (`/wink:setup`) installs or repairs Wink.
+
+```
+/plugin install wink --marketplace wink-browser/wink
+```
+
+Without Wink, the launcher is a tiny MCP server of its own, in shell and awk: it offers one tool, `setup`, which says how to get Wink, or why Wink can't run here (another system, an Intel Mac, a Wink that Wink's developer didn't sign). `/wink:setup` then runs the plugin's installer once the user agrees: it downloads `Wink.dmg` from the public releases, checks its SHA-256, its Developer ID and Apple's notarization, and copies the app to Applications. The next call to `setup` finds Wink, tells the client its tools changed (`notifications/tools/list_changed`), and hands the open session to the real bridge: first the client's own `initialize`, without its id, so Wink knows who is connecting and nothing is answered twice, then everything that follows. No restart is needed.
+
+Two settings, read from the environment Claude starts in: `WINK_MCP_HEADLESS=1` gives each session a private, headless Wink (the launcher passes `--headless`), and `WINK_APP=/path/to/Wink.app` uses a build of your own, without the signature check.
+
+`Tests/plugin_test.py` covers the launcher: against stand-ins on any system (CI runs it on Linux under several shells and awks), and against a real Wink on macOS.
+
+### Claude Code without the plugin
 
 The installed release adds itself to Claude Code at launch (`ClaudeCodeLink`, `App/Agent/AgentIntegrations.swift`):
 
@@ -22,6 +42,7 @@ The installed release adds itself to Claude Code at launch (`ClaudeCodeLink`, `A
 - It repairs a registration whose bridge no longer exists (Wink moved).
 - It leaves any other `wink` server alone.
 - It never re-adds itself once the user removes it, in Settings › Agents or with `claude mcp remove`.
+- It steps aside for the plugin. When Claude Code has the Wink plugin on for every project (Wink asks `claude plugin list`), a second entry would show Claude every tool twice. So Wink doesn't add its own, and takes its own out if it is there. If the plugin goes away, Wink adds itself again. A plugin installed for a single project doesn't count.
 
 Development builds and copies outside an Applications folder never register.
 
@@ -80,6 +101,7 @@ A model turn costs seconds; a tool call costs milliseconds. So Wink spends its e
 - **Settling is polled from Wink, not from page timers.** Background tabs, whose timers Chromium throttles, settle as fast as visible ones. Navigations end the wait as soon as the page loads.
 - **Screenshots are in CSS pixels**, so coordinates from the image can be clicked as-is. They are also half the size of a Retina capture, so cheaper for the model.
 - **The same tools, byte for byte, every session.** Tool definitions are serialized with sorted keys, so an agent's prompt cache keeps hitting across sessions and Wink restarts.
+- **Every tool says what it is.** Each one carries a title for the client's tool list and MCP's hints: `readOnlyHint` on the tools that only look (`find`, `snapshot`, `read_page`, `screenshot`, `console_logs`, …), and `destructiveHint` on the ones that can do something that can't be undone, which is `tab_close` and everything that acts on a page: `click`, `type`, `fill_form`, `press_key`, `select_option`, `drag`, `upload_file`, `handle_dialog`, `batch`, `evaluate` and `storage`. A client can ask before those; Wink's own guardrails apply either way.
 
 ### For web developers
 

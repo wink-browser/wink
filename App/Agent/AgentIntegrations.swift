@@ -39,15 +39,16 @@ enum ShellEnvironment {
         return env
     }
 
-    /// Runs a command with the login environment; returns its status and output.
-    static func run(_ executable: String, _ arguments: [String]) -> (status: Int32, output: String) {
+    /// Runs a command with the login environment; returns its status and
+    /// output (without what it wrote to stderr when `errors` is false).
+    static func run(_ executable: String, _ arguments: [String], errors: Bool = true) -> (status: Int32, output: String) {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executable)
         process.arguments = arguments
         process.environment = environment()
         let pipe = Pipe()
         process.standardOutput = pipe
-        process.standardError = pipe
+        process.standardError = errors ? pipe : FileHandle.nullDevice
         process.standardInput = FileHandle.nullDevice
         do { try process.run() } catch { return (-1, error.localizedDescription) }
         let data = pipe.fileHandleForReading.readDataToEndOfFile()
@@ -66,6 +67,11 @@ enum ShellEnvironment {
 /// Wink never re-adds itself after the user removes it (here or with
 /// `claude mcp remove`), and it repairs a registration that points at a copy
 /// of Wink that has moved or been deleted.
+///
+/// The Wink plugin for Claude (`plugin/` in this repository) connects Claude
+/// Code to Wink too. With the plugin on for every project, Wink's own entry
+/// would show Claude each tool twice, so Wink doesn't add it, and takes it out
+/// if it is there. If the plugin goes away later, Wink adds itself again.
 @MainActor
 @Observable
 final class ClaudeCodeLink {
@@ -76,6 +82,8 @@ final class ClaudeCodeLink {
         /// No Claude Code on this Mac.
         case notInstalled
         case connected
+        /// Claude Code reaches Wink through the Wink plugin for Claude.
+        case plugin
         case notConnected
         /// Claude Code uses another copy of Wink (the path of its bridge).
         case otherCopy(String)
@@ -83,9 +91,14 @@ final class ClaudeCodeLink {
 
     private(set) var status: Status = .unknown
     private(set) var busy = false
+    /// Whether Claude Code has the Wink plugin on for every project. Found in
+    /// the background (it means running `claude`), so false until then.
+    private(set) var hasPlugin = false
 
     @ObservationIgnored private let defaults = UserDefaults.standard
-    /// "added" once Wink is in Claude Code; "declined" after the user removed it.
+    /// "added" once Wink is in Claude Code; "declined" after the user removed
+    /// it; "plugin" when Wink left or took its own entry out because the
+    /// plugin connects it.
     private static let stateKey = "claudeCode.link"
 
     var bridgePath: String { WinkPaths.shared.mcpBridgeExecutable.path }
@@ -106,29 +119,46 @@ final class ClaudeCodeLink {
 
     // MARK: Launch
 
-    /// Called at launch: adds Wink to Claude Code unless it's there, or the
-    /// user took it out.
+    /// Called at launch: adds Wink to Claude Code unless it's there, the
+    /// user took it out, or the Wink plugin connects it already.
     func linkAtLaunch() {
         guard Self.linksAutomatically, WinkSettings.shared.mcpServerEnabled else {
             refresh()
+            refreshPlugin()
             return
         }
         let state = defaults.string(forKey: Self.stateKey)
         let claude = ClaudeCodeLocator.find()
         let bridge = bridgePath
         Task.detached(priority: .utility) {
+            let plugin = claude.map(Self.pluginEnabled) ?? false
             var outcome: String? = state
             switch Self.registeredCommand() {
             case bridge?:
-                outcome = "added"
+                // With the plugin, Wink's own entry is a second copy of every tool.
+                if plugin, let claude, Self.remove(claude).status == 0 {
+                    outcome = "plugin"
+                    NSLog("[wink] Claude Code has the Wink plugin: took Wink's own entry out of its MCP servers")
+                } else {
+                    outcome = "added"
+                }
             case let command?:
-                // Re-point only a stale registration of Wink's own bridge;
-                // another live copy, or someone else's "wink", stays as it is.
+                // Re-point only a stale registration of Wink's own bridge
+                // (with the plugin, take it out instead); another live copy,
+                // or someone else's "wink", stays as it is.
                 let staleWink = command.hasSuffix("/Contents/MacOS/wink-mcp") && !FileManager.default.fileExists(atPath: command)
-                if staleWink, state != "declined", let claude, Self.add(claude, bridge).status == 0 { outcome = "added" }
+                if staleWink, state != "declined", let claude {
+                    if plugin {
+                        if Self.remove(claude).status == 0 { outcome = "plugin" }
+                    } else if Self.add(claude, bridge).status == 0 {
+                        outcome = "added"
+                    }
+                }
             case nil:
                 if state == "added" {
                     outcome = "declined"  // the user removed it from Claude Code
+                } else if plugin {
+                    if state != "declined" { outcome = "plugin" }  // nothing to add
                 } else if state != "declined", let claude, Self.add(claude, bridge).status == 0 {
                     outcome = "added"
                     NSLog("[wink] added Wink to Claude Code's MCP servers")
@@ -137,6 +167,7 @@ final class ClaudeCodeLink {
             let result = outcome
             await MainActor.run {
                 if let result { self.defaults.set(result, forKey: Self.stateKey) }
+                self.hasPlugin = plugin
                 self.refresh()
             }
         }
@@ -151,12 +182,34 @@ final class ClaudeCodeLink {
         case bridgePath?: status = .connected
         case let command? where command.hasSuffix("/Contents/MacOS/wink-mcp")
             && FileManager.default.fileExists(atPath: command): status = .otherCopy(command)
-        default: status = installed ? .notConnected : .notInstalled
+        default: status = hasPlugin ? .plugin : installed ? .notConnected : .notInstalled
+        }
+    }
+
+    /// Asks Claude Code, in the background, whether it has the Wink plugin.
+    func refreshPlugin() {
+        guard let claude = ClaudeCodeLocator.find() else { return }
+        Task.detached(priority: .utility) {
+            let plugin = Self.pluginEnabled(claude)
+            await MainActor.run {
+                self.hasPlugin = plugin
+                self.refresh()
+            }
         }
     }
 
     /// Adds this Wink to Claude Code (Settings, the Welcome window, the menu).
     func connect(announce: Bool = false) {
+        if hasPlugin {
+            // A second entry would show Claude every tool twice.
+            if announce {
+                let alert = NSAlert()
+                alert.messageText = "Claude Code can use Wink"
+                alert.informativeText = "It has the Wink plugin. Start a Claude Code session and ask it to use Wink, e.g. “open localhost:3000 in Wink and check the console for errors”."
+                alert.runModal()
+            }
+            return
+        }
         guard let claude = ClaudeCodeLocator.find() else {
             let alert = NSAlert()
             alert.messageText = "Claude Code isn't installed"
@@ -199,7 +252,7 @@ final class ClaudeCodeLink {
         }
         busy = true
         Task.detached(priority: .userInitiated) {
-            _ = ShellEnvironment.run(claude, ["mcp", "remove", "--scope", "user", "wink"])
+            _ = Self.remove(claude)
             await MainActor.run {
                 self.busy = false
                 self.refresh()
@@ -225,8 +278,29 @@ final class ClaudeCodeLink {
     }
 
     nonisolated private static func add(_ claude: String, _ bridge: String) -> (status: Int32, output: String) {
-        _ = ShellEnvironment.run(claude, ["mcp", "remove", "--scope", "user", "wink"])
+        _ = remove(claude)
         return ShellEnvironment.run(claude, ["mcp", "add", "--scope", "user", "wink", "--", bridge])
+    }
+
+    nonisolated private static func remove(_ claude: String) -> (status: Int32, output: String) {
+        ShellEnvironment.run(claude, ["mcp", "remove", "--scope", "user", "wink"])
+    }
+
+    /// Whether Claude Code has the Wink plugin on for every project: installed
+    /// for the user, or synced from their claude.ai account, and enabled. One
+    /// installed for a single project doesn't count, because everywhere else
+    /// Claude Code still needs Wink's own entry.
+    nonisolated static func pluginEnabled(_ claude: String) -> Bool {
+        let listing = ShellEnvironment.run(claude, ["plugin", "list", "--json"], errors: false)
+        guard listing.status == 0, let data = listing.output.data(using: .utf8),
+              let plugins = (try? JSONSerialization.jsonObject(with: data)) as? [[String: Any]] else { return false }
+        return plugins.contains { plugin in
+            guard let id = plugin["id"] as? String, id.hasPrefix("wink@"), plugin["enabled"] as? Bool == true,
+                  ["user", "synced", "managed"].contains(plugin["scope"] as? String ?? ""),
+                  let folder = plugin["installPath"] as? String else { return false }
+            // Wink's own plugin, not another one that happens to be called wink.
+            return FileManager.default.fileExists(atPath: folder + "/scripts/wink-mcp.sh")
+        }
     }
 
     private static func copy(_ text: String) {

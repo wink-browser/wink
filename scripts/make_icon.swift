@@ -10,17 +10,26 @@
 //   - Winky.jpg + WinkyAvatar.png (optional third argument: Winky's portrait):
 //     the welcome-screen portrait and the circle-ready face crop for Winky,
 //     Wink's assistant.
+//   - with `--listing <out.png|jpg>`: the eye on coral paper as a plain square
+//     with no margin or mask, for places that crop icons themselves (the
+//     Claude plugin's listing, plugin/assets/icon.jpg).
 //
 //   make icon
 //   (or: swiftc scripts/make_icon.swift -o build/make_icon &&
-//        build/make_icon Resources/Brand/wink-eye.jpg Resources/AppIcon.icns [Resources/Brand/winky.jpg])
+//        build/make_icon Resources/Brand/wink-eye.jpg Resources/AppIcon.icns [Resources/Brand/winky.jpg]
+//                        [--listing plugin/assets/icon.jpg])
 
 import AppKit
 
-let arguments = CommandLine.arguments
+var arguments = CommandLine.arguments
+var listing: URL?
+if let flag = arguments.firstIndex(of: "--listing"), flag + 1 < arguments.count {
+    listing = URL(fileURLWithPath: arguments[flag + 1])
+    arguments.removeSubrange(flag...(flag + 1))
+}
 guard arguments.count == 3 || arguments.count == 4,
       let source = NSImage(contentsOfFile: arguments[1])?.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
-    FileHandle.standardError.write("usage: make_icon <artwork.jpg|png> <out.icns> [winky.jpg]\n".data(using: .utf8)!)
+    FileHandle.standardError.write("usage: make_icon <artwork.jpg|png> <out.icns> [winky.jpg] [--listing <out.png|jpg>]\n".data(using: .utf8)!)
     exit(1)
 }
 let output = URL(fileURLWithPath: arguments[2])
@@ -131,6 +140,25 @@ try iconutil.run()
 iconutil.waitUntilExit()
 try? FileManager.default.removeItem(at: iconset)
 guard iconutil.terminationStatus == 0 else { exit(iconutil.terminationStatus) }
+
+// MARK: - The listing icon
+
+if let listing {
+    let pixels = 1024
+    let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: pixels, pixelsHigh: pixels, bitsPerSample: 8,
+                               samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
+                               bytesPerRow: 0, bitsPerPixel: 0)!
+    NSGraphicsContext.saveGraphicsState()
+    NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+    NSGraphicsContext.current!.cgContext.interpolationQuality = .high
+    NSGraphicsContext.current!.cgContext.draw(art, in: CGRect(x: 0, y: 0, width: pixels, height: pixels))
+    NSGraphicsContext.restoreGraphicsState()
+    let jpeg = ["jpg", "jpeg"].contains(listing.pathExtension.lowercased())
+    let data = jpeg ? rep.representation(using: .jpeg, properties: [.compressionFactor: 0.9])
+                    : rep.representation(using: .png, properties: [:])
+    try data!.write(to: listing)
+    print("✓ \(listing.path)")
+}
 
 // MARK: - The eye, cut out
 

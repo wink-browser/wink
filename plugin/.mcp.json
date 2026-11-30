@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "wink": {
+      "command": "sh",
+      "args": ["${CLAUDE_PLUGIN_ROOT}/scripts/wink-mcp.sh"]
+    }
+  }
+}

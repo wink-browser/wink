@@ -1,0 +1,19 @@
+{
+  "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
+  "name": "wink-browser",
+  "description": "Wink, a private browser for macOS that Claude can drive.",
+  "owner": {
+    "name": "The Wink Authors",
+    "url": "https://github.com/wink-browser"
+  },
+  "plugins": [
+    {
+      "name": "wink",
+      "displayName": "Wink Browser",
+      "description": "Give Claude a real browser on your Mac, and watch it work. Claude browses, fills in forms, and tests and debugs web apps in Wink, which shows every step and asks before anything consequential.",
+      "source": "./plugin",
+      "category": "development",
+      "homepage": "https://wink.minnebo.ai"
+    }
+  ]
+}
