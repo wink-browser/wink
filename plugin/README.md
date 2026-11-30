@@ -18,7 +18,7 @@ In Claude Code:
 /plugin install wink --marketplace wink-browser/wink
 ```
 
-Or add the marketplace first with `/plugin marketplace add wink-browser/wink`, then `/plugin install wink@wink-browser`. In the Claude desktop app, choose **Customize > Plugins > Add > Add marketplace** and enter `wink-browser/wink`.
+Or add the marketplace first with `/plugin marketplace add wink-browser/wink`, then `/plugin install wink@wink-browser`. In the Claude desktop app, choose **Customize > Plugins > Add > Add marketplace** and enter `https://github.com/wink-browser/wink`.
 
 Then run `/wink:setup`. If Wink isn't on your Mac yet, Claude says what it is about to download and installs it once you agree. You can also [download Wink](https://wink.minnebo.ai/download) yourself and drag it to Applications.
 
