@@ -45,7 +45,7 @@ if(NOT CMAKE_OSX_SYSROOT AND NOT DEFINED ENV{SDKROOT})
   endif()
 endif()
 
-project(Wink VERSION 0.8.5 LANGUAGES C CXX Swift)
+project(Wink VERSION 0.9.0 LANGUAGES C CXX Swift)
 
 if(NOT APPLE)
   message(FATAL_ERROR "Wink currently targets macOS only.")
