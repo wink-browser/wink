@@ -143,13 +143,15 @@ enum MainMenu {
         readingList.submenu?.delegate = ReadingListMenu.shared
         let bookmarks = submenu("Bookmarks", [
             item("Bookmark This Page", #selector(AppDelegate.bookmarkAction(_:)), "d"),
+            // (Chrome's ⇧⌘D for it is Wink's Pin Tab, as Safari's ⇧⌘D is its Reading List.)
+            item("Bookmark All Tabs…", #selector(AppDelegate.bookmarkAllTabsAction(_:))),
             // The Bookmarks view, as Safari's and Chrome's ⌥⌘B show theirs (a search of them is in the address bar too).
             item("Show All Bookmarks", #selector(AppDelegate.showAllBookmarksAction(_:)), "b", [.command, .option]),
             .separator(),
             item("Add to Reading List", #selector(AppDelegate.readingListAction(_:))),
             readingList,
         ])
-        // Below those: the pages kept, the latest first.
+        // Below those: Wink's own bookmarks, the latest first, then each folder as a menu of its own.
         bookmarks.submenu?.delegate = BookmarksMenu.shared
         main.addItem(bookmarks)
         main.addItem(submenu("Agents", [
@@ -395,16 +397,25 @@ final class HistoryMenu: NSObject, NSMenuDelegate {
     }
 }
 
-/// The pages kept as bookmarks, at the foot of the Bookmarks menu, drawn up
-/// each time it opens: the latest first (choosing one opens it; with ⌘ held,
-/// in a new tab). The rest are a search away, in the command bar.
+/// The bookmarks, at the foot of the Bookmarks menu, drawn up each time it
+/// opens, as Safari's and Chrome's list theirs: Wink's own (those in no
+/// folder), the latest first, then each folder (brought from another browser
+/// or a file, or made by Bookmark All Tabs) as a menu of its own, drawn up as
+/// it opens: its folders, its bookmarks, and Open in New Tabs. Choosing a
+/// bookmark opens it (with ⌘ held, in a new tab). The rest are a search away,
+/// in the command bar, and all of them in the Bookmarks view.
 @MainActor
 final class BookmarksMenu: NSObject, NSMenuDelegate {
     static let shared = BookmarksMenu()
 
     /// Marks the list's items: everything from the first one on is redrawn.
     private static let listTag = 7002
+    /// How many of Wink's own the menu lists, and of a folder's in its menu.
     private static let shown = 20
+    static let shownInFolder = 200
+
+    /// The folders' menus while the menu bar has them (a menu holds its delegate weakly).
+    private var folderMenus: [BookmarkFolderMenu] = []
 
     func menuNeedsUpdate(_ menu: NSMenu) {
         // (A ⌘ key looking for its item asks too: the list has no keys.)
@@ -416,21 +427,95 @@ final class BookmarksMenu: NSObject, NSMenuDelegate {
         if let first = menu.items.firstIndex(where: { $0.tag == Self.listTag }) {
             while menu.items.count > first { menu.removeItem(at: first) }
         }
-        let kept = HistoryStore.shared.recentBookmarks(limit: Self.shown)
-        guard !kept.isEmpty else { return }
-        var items: [NSMenuItem] = [.separator()]
-        for bookmark in kept {
-            var title = bookmark.title.trimmingCharacters(in: .whitespacesAndNewlines)
-            if title.isEmpty { title = URLInput.display(bookmark.url) }
-            if title.count > 64 { title = title.prefix(63) + "…" }
-            let row = HistoryMenu.shared.row(title, url: bookmark.url, action: #selector(HistoryMenu.visit(_:)))
-            row.representedObject = bookmark.url
-            items.append(row)
-        }
+        folderMenus.removeAll()
+        let own = HistoryStore.shared.bookmarks(directlyIn: "", limit: Self.shown)
+        let folders = Self.folders(in: "", among: HistoryStore.shared.bookmarkFolders())
+        guard !own.isEmpty || !folders.isEmpty else { return }
+        let items: [NSMenuItem] = [.separator()] + own.map(Self.row) + folders.map(folderItem)
         for item in items {
             item.tag = Self.listTag
             menu.addItem(item)
         }
+    }
+
+    /// A bookmark's item: its title (or address), its site's icon.
+    static func row(_ bookmark: BookmarkEntry) -> NSMenuItem {
+        var title = bookmark.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        if title.isEmpty { title = URLInput.display(bookmark.url) }
+        if title.count > 64 { title = title.prefix(63) + "…" }
+        let row = HistoryMenu.shared.row(title, url: bookmark.url, action: #selector(HistoryMenu.visit(_:)))
+        row.representedObject = bookmark.url
+        return row
+    }
+
+    /// A folder's item (`path` names it with the folders above it): its own name, opening its menu.
+    func folderItem(_ path: String) -> NSMenuItem {
+        let name = path.components(separatedBy: " › ").last ?? path
+        let item = NSMenuItem(title: name, action: nil, keyEquivalent: "")
+        item.image = NSImage(systemSymbolName: "folder", accessibilityDescription: nil)
+        let submenu = NSMenu(title: name)
+        let filler = BookmarkFolderMenu(path: path)
+        folderMenus.append(filler)
+        submenu.delegate = filler
+        item.submenu = submenu
+        return item
+    }
+
+    /// The folders right inside `parent` ("" for those in none), named with the folders above them, by name:
+    /// from every folder that has bookmarks (one whose folders alone have some is there too).
+    static func folders(in parent: String, among paths: [String]) -> [String] {
+        let prefix = parent.isEmpty ? "" : parent + " › "
+        var found: [String] = []
+        var seen = Set<String>()
+        for path in paths where path.count > prefix.count && path.hasPrefix(prefix) {
+            let name = String(path.dropFirst(prefix.count)).components(separatedBy: " › ")[0]
+            if seen.insert(name).inserted { found.append(prefix + name) }
+        }
+        return found.sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
+    }
+}
+
+/// A folder's menu in the Bookmarks menu, drawn up as it opens: the folders in it, its bookmarks (the latest
+/// first, so many of them as `BookmarksMenu.shownInFolder`, the rest in the Bookmarks view), then Open in New Tabs,
+/// for its bookmarks and its folders', the first in front.
+@MainActor
+final class BookmarkFolderMenu: NSObject, NSMenuDelegate {
+    let path: String
+
+    init(path: String) { self.path = path }
+
+    // (It has no keys: a ⌘ key looking for its item never draws it up.)
+    func menuHasKeyEquivalent(_ menu: NSMenu, for event: NSEvent, target: AutoreleasingUnsafeMutablePointer<AnyObject?>,
+                              action: UnsafeMutablePointer<Selector?>) -> Bool { false }
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        menu.removeAllItems()
+        let shown = BookmarksMenu.shownInFolder
+        for folder in BookmarksMenu.folders(in: path, among: HistoryStore.shared.bookmarkFolders()) {
+            menu.addItem(BookmarksMenu.shared.folderItem(folder))
+        }
+        let kept = HistoryStore.shared.bookmarks(directlyIn: path, limit: shown + 1)
+        kept.prefix(shown).forEach { menu.addItem(BookmarksMenu.row($0)) }
+        if kept.count > shown {
+            let more = NSMenuItem(title: "More in the Bookmarks View…", action: #selector(showAll(_:)), keyEquivalent: "")
+            more.target = self
+            menu.addItem(more)
+        }
+        menu.addItem(.separator())
+        let open = NSMenuItem(title: "Open in New Tabs", action: #selector(openAll(_:)), keyEquivalent: "")
+        open.target = self
+        menu.addItem(open)
+    }
+
+    @objc func showAll(_ sender: NSMenuItem) {
+        guard let app = AppDelegate.shared else { return }
+        (app.activeWindow ?? app.makeWindow(isPrivate: false)).bookmarks.show()
+    }
+
+    @objc func openAll(_ sender: NSMenuItem) {
+        guard let app = AppDelegate.shared else { return }
+        (app.activeWindow ?? app.makeWindow(isPrivate: false))
+            .openFolderInTabs(HistoryStore.shared.bookmarks(inFolder: path), showFirst: true)
     }
 }
 

@@ -1594,7 +1594,7 @@ def bookmarks(wink, web, secure):
     before = count(wink.state())
     wink.run(f"new-window {web}/page/keep-me")
     wink.wait("(a window of this section's own)", lambda s: count(s) == before + 1 and loaded("Page keep-me")(s))
-    check("the Bookmarks menu offers to keep the page", listed()[:2] == ["Bookmark This Page", "Show All Bookmarks"]
+    check("the Bookmarks menu offers to keep the page", [item.removesuffix(" (off)") for item in listed()[:3]] == ["Bookmark This Page", "Bookmark All Tabs…", "Show All Bookmarks"]
           and "Page keep-me" not in listed(), listed())
     answer = wink.output("key d cmd", "key.txt")
     check("⌘D is Bookmark This Page", "item=Bookmark This Page" in answer, answer)
@@ -6998,7 +6998,7 @@ def reading_list(wink, web, secure):
     before = count(wink.state())
     wink.run(f"new-window {web}/later/a")
     wink.wait("(a window of this section's own)", lambda s: count(s) == before + 1 and loaded("Later a")(s))
-    check("the Bookmarks menu offers the Reading List", listed()[2:5] == ["-", "Add to Reading List", "Reading List"], listed())
+    check("the Bookmarks menu offers the Reading List", listed()[3:6] == ["-", "Add to Reading List", "Reading List"], listed())
     check("which is empty", shelf() == ["No Pages to Read (off)", "-", "Mark All as Read (off)", "Clear Read Items (off)"], shelf())
     check("(its folder is there, the user's alone, and empty)", os.path.isdir(folder) and mode(folder) == "0o700" and files() == [],
           (os.path.isdir(folder) and mode(folder), files()))
@@ -7734,7 +7734,8 @@ def bookmarks_file(wink, web, secure):
     check("...in a moment", took < 20, took)
 
     listing = wink.output("bookmarks-view-folder-menu Bulk import", "menu.txt").splitlines()
-    check("a folder heading's right-click menu offers to delete it", listing == ["Delete Folder"], listing)
+    check("a folder heading's right-click menu offers to delete it", listing == ["Open in New Tabs", "-", "Delete Folder"],
+          listing)
     wink.run("bookmarks-view-folder-menu Bulk import | Delete Folder")
     check("Delete Folder takes the import away in one go", eventually(lambda: not any("/bulk/" in url for url in stored()), timeout=20),
           sum("/bulk/" in url for url in stored()))
@@ -7829,6 +7830,191 @@ def bookmarks_file(wink, web, secure):
     check("(and off the Reading List)", eventually(lambda: not shelved()), shelved())
     wink.run("close-window")
     wink.wait("(this section's window closed)", lambda s: count(s) == first)
+
+
+@section
+def bookmarks_folders(wink, web, secure):
+    """The Bookmarks menu lists Wink's own bookmarks, then each folder as a menu of its own, as Safari's and Chrome's
+    do: the folders in it, its bookmarks, and Open in New Tabs, which opens its bookmarks and its folders' in tabs
+    after the one in front, the first of them in front (a folder heading's, in the Bookmarks view, all behind it, the
+    view staying); the first ten load at once, the rest when first shown. Bookmarks › Bookmark All Tabs… keeps a
+    window's pages in a new folder, in the order of their tabs, under the name asked for; a page that is a bookmark
+    already stays where it is (a page is kept once), so no folder empties."""
+    port = web.rsplit(":", 1)[1]
+    one, two = (f"http://{host}:{port}" for host in HISTORY_HOSTS)
+    database = os.path.join(WORK, "home", "State", "history.sqlite")
+    own, work = f"{one}/hv/own1", f"{two}/hv/w1"
+    other, third, fourth, fifth = (f"{two}/hv/b{n}" for n in range(2, 6))
+    trip = [f"{two}/hv/t{n}" for n in range(1, 13)]
+    food = [f"{one}/hv/f1", f"{one}/hv/f2"]
+    deep = f"{one}/hv/d1"
+
+    def count(state):
+        return state.count("browser window:")
+
+    def loaded(title):
+        return lambda s: active(s) == title and "loading=false" in front(s)
+
+    def menu(path):
+        return wink.output(f"menu {path}", "menubar.txt").splitlines()
+
+    def tabs(state):
+        return lines(window(state), "tab ")
+
+    def address(line):
+        return line.rsplit(" ", 1)[1]
+
+    def field(line, name):
+        return line.split(f" {name}=", 1)[1].split(" ", 1)[0] if f" {name}=" in line else None
+
+    def tab_title(line):
+        return line.split(" title=", 1)[1].split(" owner=", 1)[0]
+
+    def view(state):
+        found = lines(window(state), "bookmarks shown=")
+        return found[0] if found else ""
+
+    def notice(state):
+        found = lines(window(state), "zoom chip=")
+        return found[0].split(" notice=", 1)[1].split(" kept=", 1)[0] if found else "?"
+
+    def query(sql, args=()):
+        connection = sqlite3.connect(f"file:{database}?mode=ro", uri=True)
+        try:
+            return connection.execute(sql, args).fetchall()
+        finally:
+            connection.close()
+
+    def kept(url):
+        """(title, folder) of the bookmark of `url`, or None."""
+        found = query("SELECT title, folder FROM bookmarks WHERE url = ?", (url,))
+        return found[0] if found else None
+
+    def in_folder(folder):
+        """The addresses in `folder`, the latest added first (as the menu and the view list them)."""
+        return [row[0] for row in query("SELECT url FROM bookmarks WHERE folder = ? ORDER BY added DESC, url", (folder,))]
+
+    first = count(wink.state())
+    wink.run(f"new-window {one}/hv/start")
+    wink.wait("(a window of this section's own)", lambda s: count(s) == first + 1 and loaded("History start")(s))
+    listed = menu("Bookmarks")
+    check("Bookmarks › Bookmark All Tabs…, after Bookmark This Page; not with one page open",
+          listed[:3] == ["Bookmark This Page", "Bookmark All Tabs… (off)", "Show All Bookmarks"], listed[:4])
+
+    # Wink's own, and folders brought from another browser: Trip (and its Food), Work, and Deep, with bookmarks
+    # only in its folder Er. One at a time, so that they were added in this order (the latest listed first).
+    wink.run(f"bookmarks-add {own} | Own one | ")
+    for n, url in enumerate(trip, 1):
+        wink.run(f"bookmarks-add {url} | Trip {n} | Trip")
+    for n, url in enumerate(food, 1):
+        wink.run(f"bookmarks-add {url} | Food {n} | Trip › Food")
+    wink.run(f"bookmarks-add {work} | Work page | Work", f"bookmarks-add {deep} | Deep page | Deep › Er")
+    check("(they are kept)", eventually(lambda: len(in_folder("Trip")) == 12 and kept(deep) is not None),
+          (len(in_folder("Trip")), kept(deep)))
+
+    listed = menu("Bookmarks")
+    mine = [line for line in listed if line in ("Own one", "Deep", "Trip", "Work")]
+    check("the Bookmarks menu lists Wink's own, then each folder (one with only folders in it too), by name",
+          mine == ["Own one", "Deep", "Trip", "Work"], listed)
+    listed = menu("Bookmarks | Trip")
+    check("...a folder's menu: the folders in it, its bookmarks, the latest first, then Open in New Tabs",
+          listed == ["Food"] + [f"Trip {n}" for n in range(12, 0, -1)] + ["-", "Open in New Tabs"], listed)
+    listed = menu("Bookmarks | Trip | Food")
+    check("...and a folder's in it", listed == ["Food 2", "Food 1", "-", "Open in New Tabs"], listed)
+    listed = menu("Bookmarks | Deep")
+    check("...one with only a folder in it", listed == ["Er", "-", "Open in New Tabs"], listed)
+    wink.run("menu-pick Bookmarks | Work | Work page")
+    wink.wait("choosing a bookmark in a folder's menu opens it here", loaded("History w1"))
+
+    # Open in New Tabs, from the menu: the folder's bookmarks and its folders', after the tab in front.
+    before = [address(line) for line in tabs(wink.state())]
+    wink.run("menu-pick Bookmarks | Trip | Open in New Tabs")
+    expected = in_folder("Trip") + in_folder("Trip › Food")
+    state = wink.wait("Open in New Tabs opens the folder's bookmarks and its folders' in tabs, the first in front",
+                      lambda s: len(tabs(s)) == len(before) + 14 and loaded("History t12")(s))
+    now = [address(line) for line in tabs(state)]
+    at = now.index(work) + 1
+    check("...after the tab that was in front, in the folder's order", now[at:at + 14] == expected, (now, expected))
+    opened = tabs(state)[at:at + 14]
+    check("...the first ten loading at once",
+          all(field(line, "asleep") == "false" for line in opened[:10]), [field(line, "asleep") for line in opened])
+    check("...the rest when first shown, named by their bookmarks meanwhile",
+          [(field(line, "asleep"), tab_title(line)) for line in opened[10:]]
+          == [("true", "Trip 2"), ("true", "Trip 1"), ("true", "Food 2"), ("true", "Food 1")],
+          [(field(line, "asleep"), tab_title(line)) for line in opened[10:]])
+    wink.run("select 8")  # (the last tab)
+    wink.wait("...as one is", loaded("History f1"))
+
+    # From a folder heading of the Bookmarks view: all behind the tab in front, the view staying.
+    wink.run("bookmarks-view")
+    state = wink.wait("(the Bookmarks view)", lambda s: " shown=true " in " " + view(s) + " ")
+    in_front = active(state)
+    listed = wink.output("bookmarks-view-folder-menu Work", "menu.txt").splitlines()
+    check("a folder heading's menu in the Bookmarks view offers Open in New Tabs",
+          listed == ["Open in New Tabs", "-", "Delete Folder"], listed)
+    listed = wink.output("bookmarks-view-folder-menu", "menu.txt").splitlines()
+    check("...Wink's own heading too, with no folder to delete", listed == ["Open in New Tabs"], listed)
+    count_before = len(tabs(state))
+    wink.run("bookmarks-view-folder-menu Deep | Open in New Tabs")
+    state = wink.wait("...which opens them behind the tab in front, the view staying",
+                      lambda s: len(tabs(s)) == count_before + 1 and active(s) == in_front
+                      and " shown=true " in " " + view(s) + " ")
+    check("...(a folder's folders' too)", deep in [address(line) for line in tabs(state)], tabs(state)[-3:])
+    wink.run("bookmarks-view")
+
+    # Bookmark All Tabs… in this window, whose pages are all bookmarks now: nothing moves, so no folder empties.
+    answer = wink.output("bookmark-all-tabs Saved", "bookmarkalltabs.txt")
+    check("Bookmark All Tabs… where every page is a bookmark already keeps nothing", answer == "none", answer)
+    wink.wait("...and says so", lambda s: "These pages are all bookmarks already" in notice(s))
+    check("...the folders they came from keep them", len(in_folder("Trip")) == 12 and in_folder("Work") == [work],
+          (in_folder("Trip"), in_folder("Work")))
+
+    # A window with a page of Wink's own bookmarks, two that aren't bookmarks, a new tab and a page again.
+    wink.run(f"new-window {own}")
+    wink.wait("(another window, with a page of Wink's own bookmarks)",
+              lambda s: count(s) == first + 2 and loaded("History own1")(s))
+    for url, title in ((other, "History b2"), (third, "History b3")):
+        wink.run(f"open {url}")
+        wink.wait(f"(and {title})", loaded(title))
+    wink.run("open")
+    wink.wait("(a new tab)", lambda s: active(s) == "New Tab")
+    wink.run(f"open {other}")
+    wink.wait("(a page again)", lambda s: loaded("History b2")(s) and len(tabs(s)) == 5)
+    listed = menu("Bookmarks")
+    check("with pages open, Bookmark All Tabs… can be chosen", "Bookmark All Tabs…" in listed, listed[:4])
+    answer = wink.output("bookmark-all-tabs Reading pile", "bookmarkalltabs.txt")
+    check("it keeps the window's pages that aren't bookmarks yet in the folder named",
+          answer == "folder=Reading pile added=2", answer)
+    check("...each once, in the order of their tabs, named as their tabs are",
+          [(url, kept(url)) for url in in_folder("Reading pile")]
+          == [(other, ("History b2", "Reading pile")), (third, ("History b3", "Reading pile"))], in_folder("Reading pile"))
+    check("...a page that was a bookmark already stays where it was", kept(own) == ("Own one", ""), kept(own))
+    wink.wait("...and it says how many, and how many were already",
+              lambda s: "2 tabs bookmarked in “Reading pile”; 1 was already" in notice(s))
+    answer = wink.output("bookmark-all-tabs", "bookmarkalltabs.txt")
+    check("(once they all are, there is nothing more to keep)", answer == "none", answer)
+    wink.run(f"open {fourth}")
+    wink.wait("(a page that isn't a bookmark)", loaded("History b4"))
+    offered = wink.output("bookmark-all-tabs", "bookmarkalltabs.txt")
+    check("with no name, it goes into a folder for the day", offered.startswith("folder=Tabs from ")
+          and offered.endswith(" added=1"), offered)
+    wink.run(f"open {fifth}")
+    wink.wait("(and another)", loaded("History b5"))
+    again = wink.output("bookmark-all-tabs", "bookmarkalltabs.txt")
+    day = offered[len("folder="):-len(" added=1")]
+    check("...and the next time, into another of that name, numbered", again == f"folder={day} (2) added=1",
+          (offered, again))
+    wink.run("close-window")
+
+    # Cleanup: this section's bookmarks, and its windows.
+    for folder in ("Reading pile", day, f"{day} (2)", "Trip", "Work", "Deep"):
+        wink.run(f"bookmarks-view-folder-menu {folder} | Delete Folder")
+    wink.run(f"bookmarks-view-menu {own} | Delete")
+    check("(this section's bookmarks taken away)",
+          eventually(lambda: query("SELECT COUNT(*) FROM bookmarks WHERE url LIKE '%/hv/%'")[0][0] == 0),
+          query("SELECT url, folder FROM bookmarks WHERE url LIKE '%/hv/%'"))
+    wink.run("close-window")
+    wink.wait("(this section's windows closed)", lambda s: count(s) == first)
 
 
 def main():

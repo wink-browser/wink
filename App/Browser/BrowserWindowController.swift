@@ -126,20 +126,23 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, TabHo
 
     // MARK: - Tabs
 
+    /// A new tab for `url`, in front (`activate`) or behind; one behind loads at once unless `loadNow` is false: then
+    /// it loads when first shown, as a window's restored tabs do, called `title` meanwhile.
     @discardableResult
     func newTab(url: String?, activate: Bool = true, after anchor: Tab? = nil, pinned: Bool = false,
                 profile: WinkProfile? = nil, profileKind: TabProfileKind? = nil, schemeAssumed: Bool = false,
-                history: KeptHistory? = nil) -> Tab {
+                history: KeptHistory? = nil, title: String = "", loadNow: Bool = true) -> Tab {
         let kind = profileKind ?? (state.isPrivate ? .privateBrowsing : .standard)
         let tab = Tab(url: url ?? "", isPinned: pinned, profile: profile ?? state.defaultProfile, profileKind: kind)
         tab.schemeAssumed = schemeAssumed
         tab.savedHistory = history  // (Back and Forward, for a tab reopened or duplicated)
         tab.host = self
         tab.favicon = FaviconCache.shared.image(for: Site.host(of: tab.url))
+        if !title.isEmpty { tab.title = title }
         insert(tab, after: anchor)
         if activate {
             select(tab)
-        } else if !(url ?? "").isEmpty {
+        } else if loadNow, !(url ?? "").isEmpty {
             // Background tabs start loading right away (like ⌘-click in Safari).
             root.content.attach(tab, visible: false)
         }
@@ -493,6 +496,122 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, TabHo
             HistoryStore.shared.addBookmark(url: tab.url, title: tab.displayTitle)
             flash("Added to Bookmarks")
         }
+    }
+
+    /// How many of the bookmarks opened as tabs at once load right away; the rest load when first shown, as a
+    /// window's restored tabs do, so that a folder of hundreds opens in a moment.
+    static let tabsLoadedAtOnce = 10
+
+    /// Bookmarks in tabs (a folder's Open in New Tabs, or several chosen in the Bookmarks view), in their order
+    /// after the tab in front: the first of them in front when `showFirst`, all behind it otherwise.
+    func openInTabs(_ kept: [BookmarkEntry], showFirst: Bool) {
+        guard !kept.isEmpty else { return }
+        if showFirst { hideLibrary() }
+        var after = state.activeTab
+        for (index, bookmark) in kept.enumerated() {
+            after = newTab(url: bookmark.url, activate: showFirst && index == 0, after: after, title: bookmark.title,
+                           loadNow: index < Self.tabsLoadedAtOnce)
+        }
+    }
+
+    /// How many tabs a folder's Open in New Tabs opens without asking (Chrome asks above fifteen).
+    static let tabsOpenedWithoutAsking = 20
+
+    /// A folder's Open in New Tabs: as `openInTabs`, but asking first when that is many tabs, since a folder doesn't
+    /// say how many it holds (an import's can hold hundreds). (A hidden test copy asks nothing.)
+    func openFolderInTabs(_ kept: [BookmarkEntry], showFirst: Bool) {
+        guard kept.count > Self.tabsOpenedWithoutAsking, !DebugDriver.isHeadless, let window else {
+            openInTabs(kept, showFirst: showFirst)
+            return
+        }
+        let alert = NSAlert()
+        alert.messageText = "Open \(kept.count) Tabs?"
+        alert.informativeText = "The folder's bookmarks open in tabs after the one in front. The first "
+            + "\(Self.tabsLoadedAtOnce) load at once, the rest when you go to them."
+        alert.addButton(withTitle: "Open Tabs")
+        alert.addButton(withTitle: "Cancel")
+        alert.beginSheetModal(for: window) { [weak self] answer in
+            if answer == .alertFirstButtonReturn { self?.openInTabs(kept, showFirst: showFirst) }
+        }
+    }
+
+    /// The window's tabs that can be kept as bookmarks (web pages), in their order, one for each page.
+    var bookmarkableTabs: [Tab] {
+        var seen = Set<String>()
+        return state.tabs.filter { HistoryStore.isRecordable($0.url) && seen.insert($0.url).inserted }
+    }
+
+    /// The pages of these tabs that aren't bookmarks yet, in the same order. (A page is kept once, in one folder,
+    /// so Bookmark All Tabs leaves a page kept already where it is, as ⌘D does: a folder of its never empties.)
+    static func notBookmarked(_ tabs: [Tab]) -> [Tab] {
+        let kept = Set(HistoryStore.shared.bookmarks(for: tabs.map(\.url)).map(\.url))
+        return tabs.filter { !kept.contains($0.url) }
+    }
+
+    /// Bookmarks › Bookmark All Tabs…, as Chrome's (Safari's Add Bookmarks for These Tabs): a sheet asks the new
+    /// folder's name. (A hidden test copy shows none: the driver's `bookmark-all-tabs` answers for it.)
+    func askToBookmarkAllTabs() {
+        let tabs = bookmarkableTabs
+        guard tabs.count > 1, !DebugDriver.isHeadless, let window else { return }
+        let fresh = Self.notBookmarked(tabs)
+        guard !fresh.isEmpty else {
+            flash("These pages are all bookmarks already")
+            return
+        }
+        let alert = NSAlert()
+        alert.messageText = "Bookmark All Tabs"
+        let already = tabs.count - fresh.count
+        alert.informativeText = "The pages open in this window go into a new folder of your bookmarks, in the order "
+            + "of their tabs." + (already == 0 ? "" : already == 1 ? " One is a bookmark already, and stays where it is."
+                                  : " \(already) are bookmarks already, and stay where they are.")
+        let field = NSTextField(string: Self.newFolderName())
+        field.frame = NSRect(x: 0, y: 0, width: 280, height: 24)
+        field.placeholderString = "Folder Name"
+        alert.accessoryView = field
+        alert.addButton(withTitle: "Bookmark Tabs")
+        alert.addButton(withTitle: "Cancel")
+        alert.window.initialFirstResponder = field
+        alert.beginSheetModal(for: window) { [weak self] answer in
+            guard answer == .alertFirstButtonReturn else { return }
+            self?.bookmarkAllTabs(inFolder: field.stringValue)
+        }
+    }
+
+    /// Keeps the window's pages that aren't bookmarks yet in the folder named (a new one, or one of that name there
+    /// already; none named, the one the sheet offers), in the order of their tabs. Says so for a moment, and how
+    /// many were kept already; returns the folder and how many went into it (nil when there was nothing to keep).
+    @discardableResult
+    func bookmarkAllTabs(inFolder name: String) -> (folder: String, added: Int)? {
+        let tabs = bookmarkableTabs
+        let fresh = Self.notBookmarked(tabs)
+        guard !fresh.isEmpty else {
+            if !tabs.isEmpty { flash("These pages are all bookmarks already") }
+            return nil
+        }
+        let typed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let folder = typed.isEmpty ? Self.newFolderName() : typed
+        let now = Date()
+        // (A thousandth of a second apart, the first the latest: a folder lists the latest added first.)
+        HistoryStore.shared.setBookmarks(fresh.enumerated().map { index, tab in
+            BookmarkEntry(url: tab.url, title: tab.displayTitle, folder: folder, added: now.addingTimeInterval(-Double(index) / 1000))
+        })
+        let already = tabs.count - fresh.count
+        flash((fresh.count == 1 ? "1 tab" : "\(fresh.count) tabs") + " bookmarked in “\(folder)”"
+              + (already == 0 ? "" : already == 1 ? "; 1 was already" : "; \(already) were already"))
+        return (folder, fresh.count)
+    }
+
+    /// The name Bookmark All Tabs offers: "Tabs from" the day, with a number after it when a folder has it already.
+    static func newFolderName(on day: Date = Date()) -> String {
+        let base = "Tabs from " + day.formatted(date: .abbreviated, time: .omitted)
+        let taken = Set(HistoryStore.shared.bookmarkFolders().map { $0.components(separatedBy: " › ")[0].lowercased() })
+        var name = base
+        var number = 2
+        while taken.contains(name.lowercased()) {
+            name = "\(base) (\(number))"
+            number += 1
+        }
+        return name
     }
 
     /// A page that failed for want of a network, opened as the copy kept with the Reading List instead (its

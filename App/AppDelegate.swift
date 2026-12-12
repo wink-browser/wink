@@ -361,6 +361,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc func previousTabAction(_ sender: Any?) { activeWindow?.selectAdjacentTab(offset: -1) }
     @objc func selectTabAction(_ sender: NSMenuItem) { activeWindow?.selectTab(atSidebarIndex: sender.tag) }
     @objc func bookmarkAction(_ sender: Any?) { activeWindow?.toggleBookmark() }
+    @objc func bookmarkAllTabsAction(_ sender: Any?) { activeWindow?.askToBookmarkAllTabs() }
     @objc func readingListAction(_ sender: Any?) { activeWindow?.toggleReadingList() }
     @objc func copyURLAction(_ sender: Any?) {
         guard let url = activeWindow?.activeTab?.url, !url.isEmpty else { return }
@@ -460,6 +461,8 @@ extension AppDelegate: NSMenuItemValidation {
         case #selector(bookmarkAction(_:)):
             menuItem.title = activeWindow?.isBookmarked == true ? "Remove Bookmark" : "Bookmark This Page"
             return activeWindow?.bookmarkable ?? false
+        case #selector(bookmarkAllTabsAction(_:)):
+            return (activeWindow?.bookmarkableTabs.count ?? 0) > 1
         case #selector(readingListAction(_:)):
             menuItem.title = activeWindow?.isOnReadingList == true ? "Remove from Reading List" : "Add to Reading List"
             return activeWindow?.bookmarkable ?? false

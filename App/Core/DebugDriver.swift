@@ -609,8 +609,9 @@ final class DebugDriver {
             var parts = argument.components(separatedBy: " | ")
             var listed = ["(no such menu)"]
             var found = NSApp.mainMenu?.items.first(where: { $0.title == parts[0] })?.submenu
-            while let menu = found, parts.count > (command == "menu-pick" ? 2 : 1),
-                  let inner = menu.items.first(where: { $0.title == parts[1] })?.submenu {
+            while let menu = found, parts.count > (command == "menu-pick" ? 2 : 1) {
+                menu.delegate?.menuNeedsUpdate?(menu)  // (as it opens: a folder of the Bookmarks menu is there only then)
+                guard let inner = menu.items.first(where: { $0.title == parts[1] })?.submenu else { break }
                 parts.removeFirst()
                 found = inner
             }
@@ -744,6 +745,11 @@ final class DebugDriver {
             }
         case "bookmarks-export":  // "path": File › Export Bookmarks…, already told where; how many: bookmarksfile.txt
             write(BookmarksFile.export(to: URL(fileURLWithPath: argument)).map { "exported=\($0)" } ?? "failed", to: "bookmarksfile.txt")
+        case "bookmark-all-tabs":
+            // "[name]": Bookmarks › Bookmark All Tabs…, its sheet answered with that folder name (none: the one it
+            // offers); the folder they went into and how many, or "none": bookmarkalltabs.txt
+            let kept = window?.bookmarkAllTabs(inFolder: argument)
+            write(kept.map { "folder=\($0.folder) added=\($0.added)" } ?? "none", to: "bookmarkalltabs.txt")
         case "update-check": UpdateCenter.shared.checkInBackground()
         case "update-state":
             try? "updates: \(UpdateCenter.shared.debugSummary) version=\(UpdateCenter.appVersion)"
@@ -1042,7 +1048,7 @@ final class DebugDriver {
                 write(items.map { $0?.title ?? "-" }.joined(separator: "\n"), to: "menu.txt")
                 if parts.count > 1, let item = items.compactMap({ $0 }).first(where: { $0.title == parts[1] }) { item.perform() }
             }
-        case "bookmarks-view-folder-menu":  // "folder[ | item]": a folder heading's right-click menu into menu.txt; with an item, chooses it
+        case "bookmarks-view-folder-menu":  // "folder[ | item]" (no folder: Wink's own heading): its right-click menu into menu.txt; with an item, chooses it
             let parts = argument.components(separatedBy: " | ")
             if let bookmarks = window?.bookmarks {
                 let items = bookmarks.folderMenuItems(for: parts[0])

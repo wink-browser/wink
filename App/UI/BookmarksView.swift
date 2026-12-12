@@ -117,8 +117,9 @@ final class BookmarksBrowser {
             return
         }
         if inNewTab || urls.count > 1 {
-            var after = controller.state.activeTab
-            for url in urls { after = controller.newTab(url: url, activate: false, after: after) }
+            let listed = Dictionary(entries.map { ($0.url, $0) }, uniquingKeysWith: { first, _ in first })
+            controller.openInTabs(urls.map { listed[$0] ?? BookmarkEntry(url: $0, title: "", folder: "", added: Date()) },
+                                  showFirst: false)
             return
         }
         hide()
@@ -142,7 +143,7 @@ final class BookmarksBrowser {
     }
 
     private func restore(_ entries: [BookmarkEntry], undoName: String?) {
-        HistoryStore.shared.restoreBookmarks(entries)
+        HistoryStore.shared.setBookmarks(entries)
         reload()
         selection = Set(entries.map(\.url)).intersection(self.entries.map(\.url))
         registerUndo(undoName ?? (entries.count == 1 ? "Delete Bookmark" : "Delete \(entries.count) Bookmarks")) {
@@ -227,8 +228,16 @@ final class BookmarksBrowser {
 
     /// The right-click menu of a folder's heading (none for Wink's own, which is no folder).
     func folderMenuItems(for folder: String) -> [Item?] {
-        guard !folder.isEmpty else { return [] }
-        return [Item(title: "Delete Folder") { [self] in deleteFolder(folder) }]
+        let open = Item(title: "Open in New Tabs") { [self] in openFolder(folder) }
+        guard !folder.isEmpty else { return [open] }
+        return [open, nil, Item(title: "Delete Folder") { [self] in deleteFolder(folder) }]
+    }
+
+    /// A heading's Open in New Tabs: the folder's bookmarks, and its folders', in tabs behind the one in front, as
+    /// bookmarks chosen open (the view stays); Wink's own heading, the bookmarks in no folder.
+    func openFolder(_ folder: String) {
+        let kept = folder.isEmpty ? HistoryStore.shared.bookmarks(directlyIn: "") : HistoryStore.shared.bookmarks(inFolder: folder)
+        controller?.openFolderInTabs(kept, showFirst: false)
     }
 
     /// Development (DebugDriver): `bookmarks shown= query= count= renaming= draft= selected=[…] folders=[Bookmarks:

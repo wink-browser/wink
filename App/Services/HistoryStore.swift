@@ -261,8 +261,9 @@ final class HistoryStore: @unchecked Sendable {
         }
     }
 
-    /// Puts bookmarks back as they were (Undo), in their folders, with when they were added.
-    func restoreBookmarks(_ entries: [BookmarkEntry]) {
+    /// Keeps these bookmarks just as given: each in its folder, with its title and when it was added (Undo puts
+    /// deleted ones back so; Bookmark All Tabs keeps a window's tabs so, in their order).
+    func setBookmarks(_ entries: [BookmarkEntry]) {
         queue.sync {
             exec("BEGIN")
             for entry in entries where Self.isRecordable(entry.url) {
@@ -284,13 +285,40 @@ final class HistoryStore: @unchecked Sendable {
         }
     }
 
-    /// The bookmarks added last, for the Bookmarks menu.
-    func recentBookmarks(limit: Int) -> [BookmarkEntry] {
+    /// The bookmarks in this folder itself, not in its folders ("" for Wink's own, in none), the latest added first:
+    /// `limit` of them, or all (the Bookmarks menu, and Wink's own as tabs).
+    func bookmarks(directlyIn folder: String, limit: Int = -1) -> [BookmarkEntry] {
         queue.sync {
-            guard let statement = prepare("SELECT url, title, folder, added FROM bookmarks ORDER BY added DESC LIMIT ?1",
-                                          [limit]) else { return [] }
+            guard let statement = prepare(
+                "SELECT url, title, folder, added FROM bookmarks WHERE folder = ?1 ORDER BY added DESC, url LIMIT ?2",
+                [folder, limit]) else { return [] }
             defer { sqlite3_finalize(statement) }
             return bookmarks(from: statement)
+        }
+    }
+
+    /// Every folder that has bookmarks of its own (named with the folders above it, `A › B`), by name.
+    func bookmarkFolders() -> [String] {
+        queue.sync {
+            guard let statement = prepare("SELECT DISTINCT folder FROM bookmarks WHERE folder <> '' ORDER BY folder COLLATE NOCASE",
+                                          []) else { return [] }
+            defer { sqlite3_finalize(statement) }
+            var names: [String] = []
+            while sqlite3_step(statement) == SQLITE_ROW { names.append(String(cString: sqlite3_column_text(statement, 0))) }
+            return names
+        }
+    }
+
+    /// The bookmarks kept for these addresses, of those that are.
+    func bookmarks(for urls: [String]) -> [BookmarkEntry] {
+        queue.sync {
+            var kept: [BookmarkEntry] = []
+            for url in urls {
+                guard let statement = prepare("SELECT url, title, folder, added FROM bookmarks WHERE url = ?1", [url]) else { continue }
+                kept += bookmarks(from: statement)
+                sqlite3_finalize(statement)
+            }
+            return kept
         }
     }
 
