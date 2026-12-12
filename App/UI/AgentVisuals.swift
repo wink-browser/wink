@@ -18,6 +18,8 @@ protocol SnapshotDrawing: AnyObject {
 /// over the page. `.outer` sits behind the card and lets the light spill onto
 /// the window around it. Both are rotating conic gradients under a static
 /// mask, so the effect is a handful of GPU composites and no main-thread work.
+/// With Reduce Motion on (Motion), the light holds still: it fades in and out
+/// but neither turns nor breathes.
 @MainActor
 final class AuroraGlowView: NSView, SnapshotDrawing {
     enum Placement { case inner, outer }
@@ -76,6 +78,7 @@ final class AuroraGlowView: NSView, SnapshotDrawing {
         spinB.compositingFilter = "screenBlendMode"
         field.addSublayer(breath)
         layer?.addSublayer(field)
+        NotificationCenter.default.addObserver(self, selector: #selector(motionChanged), name: Motion.didChange, object: nil)
     }
 
     @available(*, unavailable)
@@ -119,7 +122,7 @@ final class AuroraGlowView: NSView, SnapshotDrawing {
             startMotion()
             isDimmed = dimmed
             fade(to: dimmed ? 0.3 : Self.restingOpacity, duration: 0.7, timing: Theme.easeOut)
-            if placement == .inner {
+            if placement == .inner && !Motion.shared.reduced {
                 // One authored moment: the light arrives from just beyond the edge.
                 let bloom = CABasicAnimation(keyPath: "transform.scale")
                 bloom.fromValue = 1.035
@@ -171,7 +174,7 @@ final class AuroraGlowView: NSView, SnapshotDrawing {
     }
 
     private func startMotion() {
-        guard spinA.animation(forKey: "spin") == nil else { return }
+        guard !Motion.shared.reduced, spinA.animation(forKey: "spin") == nil else { return }
         for (gradient, period, direction) in [(spinA, 9.0, 1.0), (spinB, 13.0, -1.0)] {
             let spin = CABasicAnimation(keyPath: "transform.rotation.z")
             spin.fromValue = 0
@@ -194,6 +197,22 @@ final class AuroraGlowView: NSView, SnapshotDrawing {
     private func stopMotion() {
         for gradient in [spinA, spinB] { gradient.removeAllAnimations(); gradient.speed = 1; gradient.timeOffset = 0 }
         breath.removeAllAnimations()
+    }
+
+    /// Reduce Motion turned on or off while the light is on: it stops where it is, or turns again.
+    @objc private func motionChanged() {
+        guard isLit else { return }
+        if Motion.shared.reduced {
+            stopMotion()
+        } else {
+            startMotion()
+            if isDimmed { for gradient in [spinA, spinB] { pause(gradient) } }
+        }
+    }
+
+    /// Development (DebugDriver `state`): whether the light is on, turning and breathing.
+    var debugMotion: String {
+        "lit=\(isLit) spin=\(spinA.animation(forKey: "spin") != nil) breath=\(breath.animation(forKey: "breath") != nil)"
     }
 
     private func pause(_ layer: CALayer) {
@@ -385,6 +404,7 @@ final class EyeLayer: CALayer {
         eye.contentsGravity = .resizeAspect
         eye.minificationFilter = .trilinear
         addSublayer(eye)
+        NotificationCenter.default.addObserver(self, selector: #selector(motionChanged), name: Motion.didChange, object: nil)
     }
 
     override init(layer: Any) {
@@ -399,17 +419,31 @@ final class EyeLayer: CALayer {
         didSet { halo.contentsScale = contentsScale; eye.contentsScale = contentsScale }
     }
 
+    /// Whether the eye was asked to blink: with Reduce Motion on, it holds still instead.
+    private var wantsBlinking = false
+
+    @MainActor
     func setBlinking(_ blinking: Bool) {
-        if blinking {
+        wantsBlinking = blinking
+        if blinking && !Motion.shared.reduced {
             if eye.animation(forKey: "blink") == nil { eye.add(Brand.idleBlink(), forKey: "blink") }
         } else {
             eye.removeAnimation(forKey: "blink")
         }
     }
 
-    func wink() {
+    /// Whether it blinks now.
+    var isBlinking: Bool { eye.animation(forKey: "blink") != nil }
+
+    /// One quick blink, unless Reduce Motion is on; whether it winked.
+    @MainActor @discardableResult
+    func wink() -> Bool {
+        guard !Motion.shared.reduced else { return false }
         eye.add(Brand.wink(), forKey: "wink")
+        return true
     }
+
+    @MainActor @objc private func motionChanged() { setBlinking(wantsBlinking) }
 }
 
 /// SwiftUI wrapper: Wink's eye, blinking now and then while an agent works.
@@ -466,6 +500,9 @@ struct EyeMark: NSViewRepresentable {
 /// Draws what the agent is doing on top of the page: Wink's eye gliding to
 /// its target, a hairline around the element, a wink and a ripple on click, a
 /// caption while typing, a sweep while reading, a viewfinder on screenshots.
+/// With Reduce Motion on (Motion), nothing travels, grows or blinks: the eye
+/// appears where it acts, the ripple and viewfinder only fade, and the light
+/// that would sweep the page fades in and out where it is.
 /// Coordinates are this view's points (CSS pixels × page zoom).
 @MainActor
 final class AgentOverlayView: NSView, SnapshotDrawing {
@@ -474,6 +511,8 @@ final class AgentOverlayView: NSView, SnapshotDrawing {
     private let captionPlate = CALayer()
     private let caption = CATextLayer()
     private var orbShown = false
+    /// Development (DebugDriver `state`): the effects drawn lately, by name ("glide", "place", "pop", "ripple"…).
+    private(set) var debugEffects: [String] = []
     private var fadeWork: DispatchWorkItem?
     private var highlightWork: DispatchWorkItem?
     private var captionWork: DispatchWorkItem?
@@ -541,18 +580,26 @@ final class AgentOverlayView: NSView, SnapshotDrawing {
             from = CGPoint(x: bounds.midX, y: bounds.maxY - 34)
         }
         let distance = hypot(target.x - from.x, target.y - from.y)
-        let duration = min(0.3, 0.12 + Double(distance) / 3600)
+        // (With Reduce Motion on, the eye is put down where it acts: nothing to wait for.)
+        let reduced = Motion.shared.reduced
+        let duration = reduced ? 0 : min(0.3, 0.12 + Double(distance) / 3600)
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         orb.position = target
         CATransaction.commit()
-        let glide = CABasicAnimation(keyPath: "position")
-        glide.fromValue = NSValue(point: from)
-        glide.toValue = NSValue(point: target)
-        glide.duration = duration
-        glide.timingFunction = Theme.easeOut
-        orb.add(glide, forKey: "glide")
+        if reduced {
+            orb.removeAnimation(forKey: "glide")
+            note("place")
+        } else {
+            let glide = CABasicAnimation(keyPath: "position")
+            glide.fromValue = NSValue(point: from)
+            glide.toValue = NSValue(point: target)
+            glide.duration = duration
+            glide.timingFunction = Theme.easeOut
+            orb.add(glide, forKey: "glide")
+            note("glide")
+        }
         showOrb()
         if let rect { outline(rect, radius: radius, after: duration * 0.5) }
         scheduleFade()
@@ -560,7 +607,8 @@ final class AgentOverlayView: NSView, SnapshotDrawing {
     }
 
     func press(at point: CGPoint) {
-        orb.wink()
+        if orb.wink() { note("wink") }
+        let reduced = Motion.shared.reduced
 
         let ripple = CAShapeLayer()
         let radius: CGFloat = 16
@@ -585,11 +633,14 @@ final class AgentOverlayView: NSView, SnapshotDrawing {
         fade.values = [0, 1, 0]
         fade.keyTimes = [0, 0.15, 1]
         let group = CAAnimationGroup()
-        group.animations = [grow, fade]
+        // (Held still, the ring shows at its size and only fades.)
+        if reduced { ripple.transform = CATransform3DMakeScale(1.2, 1.2, 1) }
+        group.animations = reduced ? [fade] : [grow, fade]
         group.duration = 0.6
         group.timingFunction = Theme.easeOut
         ripple.add(group, forKey: "ripple")
         CATransaction.commit()
+        note(reduced ? "ripple" : "ripple-grow")
         scheduleFade()
     }
 
@@ -627,6 +678,22 @@ final class AgentOverlayView: NSView, SnapshotDrawing {
         band.colors = [NSColor.clear, Theme.auroraNS[2].withAlphaComponent(0.06), Theme.auroraNS[1].withAlphaComponent(0.07),
                        NSColor.clear].map(\.cgColor)
         band.locations = [0, 0.45, 0.6, 1]
+        if Motion.shared.reduced {
+            // Held still: the light fades in and out across the middle of the page instead of sweeping it.
+            band.position = CGPoint(x: bounds.midX, y: bounds.midY)
+            band.opacity = 0
+            layer?.insertSublayer(band, at: 0)
+            CATransaction.begin()
+            CATransaction.setCompletionBlock { band.removeFromSuperlayer() }
+            let wash = CAKeyframeAnimation(keyPath: "opacity")
+            wash.values = [0, 0.9, 0]
+            wash.keyTimes = [0, 0.35, 1]
+            wash.duration = 0.85
+            band.add(wash, forKey: "wash")
+            CATransaction.commit()
+            note("wash")
+            return
+        }
         band.position = CGPoint(x: bounds.midX, y: -height / 2)
         band.opacity = 0.9
         layer?.insertSublayer(band, at: 0)
@@ -640,6 +707,7 @@ final class AgentOverlayView: NSView, SnapshotDrawing {
         band.add(sweep, forKey: "sweep")
         band.position.y = bounds.height + height / 2
         CATransaction.commit()
+        note("sweep")
     }
 
     /// Viewfinder corners closing in: "taking a screenshot".
@@ -676,15 +744,19 @@ final class AgentOverlayView: NSView, SnapshotDrawing {
         fade.values = [0, 1, 1, 0]
         fade.keyTimes = [0, 0.2, 0.6, 1]
         let group = CAAnimationGroup()
-        group.animations = [close, fade]
+        let reduced = Motion.shared.reduced
+        group.animations = reduced ? [fade] : [close, fade]  // (held still, the corners only fade)
         group.duration = 0.55
         group.timingFunction = Theme.easeOut
         frame.add(group, forKey: "shutter")
         CATransaction.commit()
+        note(reduced ? "shutter" : "shutter-close")
     }
 
     func scrollHint(at point: CGPoint, deltaY: CGFloat) {
         moveCursor(to: point, highlight: nil)
+        guard !Motion.shared.reduced else { return }
+        note("nudge")
         let nudge = CAKeyframeAnimation(keyPath: "transform.translation.y")
         let d: CGFloat = deltaY >= 0 ? 10 : -10
         nudge.values = [0, d, 0]
@@ -716,14 +788,19 @@ final class AgentOverlayView: NSView, SnapshotDrawing {
                                 cornerHeight: radius, transform: nil)
         highlight.shadowPath = highlight.path
         CATransaction.commit()
-        let appear = CABasicAnimation(keyPath: "transform.scale")
-        appear.fromValue = 1.06
-        appear.toValue = 1
-        appear.duration = 0.32
-        appear.beginTime = CACurrentMediaTime() + delay
-        appear.timingFunction = Theme.easeOut
-        appear.fillMode = .backwards
-        highlight.add(appear, forKey: "appear")
+        if !Motion.shared.reduced {  // (held still, the outline only fades in)
+            let appear = CABasicAnimation(keyPath: "transform.scale")
+            appear.fromValue = 1.06
+            appear.toValue = 1
+            appear.duration = 0.32
+            appear.beginTime = CACurrentMediaTime() + delay
+            appear.timingFunction = Theme.easeOut
+            appear.fillMode = .backwards
+            highlight.add(appear, forKey: "appear")
+            note("outline-grow")
+        } else {
+            note("outline")
+        }
         animateOpacity(highlight, to: 1, duration: 0.2, delay: delay)
         releaseHighlight(after: 8)  // safety net; the action releases it sooner
     }
@@ -740,18 +817,34 @@ final class AgentOverlayView: NSView, SnapshotDrawing {
     }
 
     private func showOrb() {
+        let wasBlinking = orb.isBlinking
         orb.setBlinking(true)
+        if !wasBlinking && orb.isBlinking { note("blink") }
         if !orbShown {
             orbShown = true
-            let pop = CABasicAnimation(keyPath: "transform.scale")
-            pop.fromValue = 0.4
-            pop.toValue = 1
-            pop.duration = 0.4
-            pop.timingFunction = Theme.easeOut
-            orb.add(pop, forKey: "pop")
+            if !Motion.shared.reduced {  // (held still, the eye only fades in)
+                let pop = CABasicAnimation(keyPath: "transform.scale")
+                pop.fromValue = 0.4
+                pop.toValue = 1
+                pop.duration = 0.4
+                pop.timingFunction = Theme.easeOut
+                orb.add(pop, forKey: "pop")
+                note("pop")
+            }
         }
         animateOpacity(orb, to: 1, duration: 0.18)
     }
+
+    private func note(_ effect: String) {
+        debugEffects.append(effect)
+        if debugEffects.count > 24 { debugEffects.removeFirst(debugEffects.count - 24) }
+    }
+
+    /// Development (DebugDriver `motion-clear`).
+    func clearDebugEffects() { debugEffects = [] }
+
+    /// Development (DebugDriver `state`): whether the cursor's eye blinks now.
+    var debugEyeBlinking: Bool { orb.isBlinking }
 
     private func scheduleFade() {
         fadeWork?.cancel()

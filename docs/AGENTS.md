@@ -127,7 +127,9 @@ A model turn costs seconds; a tool call costs milliseconds. So Wink spends its e
 
 Chromium stops delivering input to pages while the Mac's display is asleep or the screen is locked. Wink listens for each click, key press, hover, scroll or drag inside the page; if the real event never arrives, it plays the same events (pointer, mouse and keyboard, Enter's form submission, HTML5 drag and drop) from inside the page. A long agent task keeps going after the screen locks.
 
-JavaScript dialogs in a tab an agent is using wait for the agent (`handle_dialog`) instead of popping up as native alerts. If one appears while the agent is paused or gone, Wink asks you in its own prompt card.
+JavaScript dialogs in a tab an agent is using wait for the agent (`handle_dialog`). If one appears while the agent is paused or gone, Wink asks you, in the card on that tab that every page's dialogs get.
+
+What only you can answer (a site's sign-in, a site asking to use your camera or location, a link to another app) waits in a card on the agent's tab, which stays behind: Wink doesn't pull you away from what you're doing. The agent hears at once, with the card's title, that its tab waits for you (`tab_open`, `navigate` and the like say "Waiting for the user…", and `tabs_list` marks the tab), so it can ask you to go and answer it. A sign-in left unanswered in an agent's tab gives up after two minutes. Reloading a page that came from a form would send the form again, which can repeat what it did, so `reload` on one waits for your answer the same way, and a page from a form that didn't load says so.
 
 On a LinkedIn-style practice page, Claude Code sent four connection requests in 6 browser calls and 28 seconds, including one guardrail prompt. Screenshot-and-click loops took about five calls per person.
 

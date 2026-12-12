@@ -1,0 +1,26 @@
+<!doctype html><meta charset="utf-8"><title>Find a stay</title><h1>Find a stay</h1>
+<label for="city">City</label>
+<input id="city" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="cities" autocomplete="off">
+<ul id="cities" role="listbox" hidden></ul>
+<label for="room">Room</label>
+<select id="room"><option>Single</option><option>Double</option><option>Suite</option></select>
+<p id="out">Nothing chosen yet</p>
+<script>
+// A field that suggests cities as it is typed into, the way search and address fields do.
+const known = ['Lisbon', 'London', 'Lyon', 'Paris'];
+const show = () => { out.textContent = `City: ${city.value || '-'} · Room: ${room.value}`; };
+city.addEventListener('input', () => {
+  const typed = city.value.trim().toLowerCase();
+  const found = typed ? known.filter(name => name.toLowerCase().startsWith(typed)) : [];
+  cities.replaceChildren(...found.map(name => {
+    const item = document.createElement('li');
+    item.setAttribute('role', 'option');
+    item.textContent = name;
+    return item;
+  }));
+  cities.hidden = !found.length;
+  city.setAttribute('aria-expanded', String(found.length > 0));
+  show();
+});
+room.addEventListener('change', show);
+</script>

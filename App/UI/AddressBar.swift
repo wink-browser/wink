@@ -26,29 +26,48 @@ final class AddressBarView: NSView {
     private unowned let controller: BrowserWindowController
     private let searchIcon = NSImageView()
     private let shieldHost: NSHostingView<AddressShieldSlot>
+    /// Reader, just before the shield, while the page reads as an article.
+    private let readerButton = ReaderBarButton()
+    /// The page's zoom while it isn't actual size, before Reader's button.
+    private let zoomButton: ZoomBarButton
+    /// Parts of the page are hidden (Hide Distracting Items), before the zoom chip.
+    private let hiddenButton: HiddenItemsBarButton
     private let privateHost: PassthroughHostingView<PrivateBadge>
     private var loop: ObservationLoop?
     private var hovering = false { didSet { if hovering != oldValue { needsDisplay = true } } }
+    /// A link, words or a file over the bar that it would take (see Drops).
+    private var dropping = false { didSet { if dropping != oldValue { needsDisplay = true } } }
     private var wasEditing = false
     private var privateTip: NSView.ToolTipTag?
 
     private static let padding: CGFloat = 10
     /// The shield and its count, at the end of the bar.
     private static let shieldWidth: CGFloat = 30
+    /// "Pop-up blocked", before the shield, while the page has had one held back.
+    private static let popupWidth: CGFloat = 22
+    /// Reader's button, before the shield's slot.
+    private static let readerWidth: CGFloat = 22
+    /// The zoom chip ("125%"), before Reader's button.
+    private static let zoomWidth: CGFloat = 40
     /// "Private", at the start of the bar in a private window.
     private static let privateWidth: CGFloat = 56
+    /// The chip for parts of the page hidden, before the zoom chip.
+    private static let hiddenWidth: CGFloat = 22
     /// One line of 13 pt text, centred on the bar.
     private static let lineHeight: CGFloat = 17
 
     init(controller: BrowserWindowController, placement: TabPlacement) {
         self.controller = controller
         self.placement = placement
-        shieldHost = NSHostingView(rootView: AddressShieldSlot(state: controller.state))
+        shieldHost = NSHostingView(rootView: AddressShieldSlot(state: controller.state, controller: controller))
         privateHost = PassthroughHostingView(rootView: PrivateBadge())
+        zoomButton = ZoomBarButton(controller: controller)
+        hiddenButton = HiddenItemsBarButton(controller: controller)
         super.init(frame: NSRect(x: 0, y: 0, width: 320, height: Self.height))
         wantsLayer = true
         layer?.cornerRadius = 10
         layer?.cornerCurve = .continuous
+        registerForDraggedTypes(LinkDrop.pasteboardKinds)
 
         searchIcon.image = NSImage(systemSymbolName: "magnifyingglass", accessibilityDescription: nil)
         searchIcon.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 11.5, weight: .semibold)
@@ -56,13 +75,25 @@ final class AddressBarView: NSView {
         // The bar sits in the titlebar; its safe area must not push the badges down.
         shieldHost.safeAreaRegions = []
         privateHost.safeAreaRegions = []
-        for view in [searchIcon, field, privateHost, shieldHost] as [NSView] { addSubview(view) }
+        readerButton.isBordered = false
+        readerButton.imagePosition = .imageOnly
+        readerButton.focusRingType = .none
+        readerButton.refusesFirstResponder = true  // a click on it leaves the keys where they were
+        readerButton.target = controller
+        readerButton.action = #selector(BrowserWindowController.toggleReaderFromButton(_:))
+        for view in [searchIcon, field, privateHost, readerButton, zoomButton, hiddenButton, shieldHost] as [NSView] { addSubview(view) }
 
         loop = ObservationLoop(track: { [weak self] in
             guard let self else { return }
             _ = self.controller.addressEditor.isEditing
             _ = WinkSettings.shared.tabPlacement
             _ = self.controller.state.activeTab?.url
+            _ = self.controller.state.activeTab?.hasCertificateProblem
+            _ = self.controller.state.activeTab?.blockedPopups.isEmpty
+            _ = self.controller.state.activeTab?.readerAvailable
+            _ = self.controller.state.activeTab?.reader
+            _ = self.controller.state.activeTab?.zoomPercent
+            _ = self.controller.state.activeTab.map { HiddenItems.shared.count(in: $0) }
         }, onChange: { [weak self] in self?.refresh() })
         refresh()
     }
@@ -81,7 +112,8 @@ final class AddressBarView: NSView {
         field.editor = owns ? editor : nil
         field.delegate = owns ? editor : nil
         if owns { editor.attach(self) }
-        field.show(AddressDisplay.text(for: controller.state.activeTab?.url ?? ""))
+        let tab = controller.state.activeTab
+        field.show(AddressDisplay.text(for: tab?.url ?? "", certificateProblem: tab?.hasCertificateProblem ?? false))
         let editing = isEditingHere
         toolTip = editing ? nil : "Search or enter address (⌘L)"
         if editing != wasEditing {
@@ -110,6 +142,13 @@ final class AddressBarView: NSView {
         let pad = Self.padding
         let height = bounds.height
         let lineY = ((height - Self.lineHeight) / 2).rounded()
+        let popups = controller.state.activeTab?.blockedPopups.isEmpty == false
+        let reader = showShield && (controller.state.activeTab.map { $0.readerAvailable || $0.reader != nil } ?? false)
+        let zoom = controller.state.activeTab?.zoomPercent ?? 100
+        let zoomed = !editing && zoom != 100
+        let hiddenCount = controller.state.activeTab.map { HiddenItems.shared.count(in: $0) } ?? 0
+        let hiding = showShield && hiddenCount > 0
+        let slot = Self.shieldWidth + (popups ? Self.popupWidth : 0)
         if editing {
             let icon: CGFloat = 16
             searchIcon.frame = NSRect(x: pad, y: ((height - icon) / 2).rounded(), width: icon, height: icon)
@@ -117,7 +156,8 @@ final class AddressBarView: NSView {
             field.frame = NSRect(x: x, y: lineY, width: max(0, bounds.width - x - pad), height: Self.lineHeight)
         } else {
             let leading = pad + (showPrivate ? Self.privateWidth : 0) + 4
-            let trailing = pad + (showShield ? Self.shieldWidth : 0) + 4
+            let trailing = pad + (showShield ? slot : 0) + (reader ? Self.readerWidth : 0) + (zoomed ? Self.zoomWidth : 0)
+                + (hiding ? Self.hiddenWidth : 0) + 4
             // A wide bar keeps equal room on both sides, so the address sits on
             // its centre; a narrow one (the sidebar's) gives the address all it can.
             let wide = bounds.width >= 360
@@ -126,8 +166,19 @@ final class AddressBarView: NSView {
             field.frame = NSRect(x: left, y: lineY, width: max(0, bounds.width - left - right), height: Self.lineHeight)
         }
         privateHost.frame = NSRect(x: pad - 2, y: ((height - 20) / 2).rounded(), width: Self.privateWidth, height: 20)
-        shieldHost.frame = NSRect(x: bounds.width - pad - Self.shieldWidth, y: ((height - 22) / 2).rounded(),
-                                  width: Self.shieldWidth, height: 22)
+        shieldHost.frame = NSRect(x: bounds.width - pad - slot, y: ((height - 22) / 2).rounded(), width: slot, height: 22)
+        readerButton.isHidden = !reader
+        readerButton.frame = NSRect(x: shieldHost.frame.minX - Self.readerWidth, y: ((height - 22) / 2).rounded(),
+                                    width: Self.readerWidth, height: 22)
+        readerButton.show(on: controller.state.activeTab?.reader != nil)
+        zoomButton.isHidden = !zoomed
+        let zoomEnd = reader ? readerButton.frame.minX : showShield ? shieldHost.frame.minX : bounds.width - pad
+        zoomButton.frame = NSRect(x: zoomEnd - Self.zoomWidth, y: ((height - 22) / 2).rounded(), width: Self.zoomWidth, height: 22)
+        if zoomed { zoomButton.show(zoom, inReader: controller.state.activeTab?.reader != nil) }
+        hiddenButton.isHidden = !hiding
+        let hiddenEnd = zoomed ? zoomButton.frame.minX : zoomEnd
+        hiddenButton.frame = NSRect(x: hiddenEnd - Self.hiddenWidth, y: ((height - 22) / 2).rounded(), width: Self.hiddenWidth, height: 22)
+        if hiding { hiddenButton.show(hiddenCount) }
         if let privateTip { removeToolTip(privateTip) }
         privateTip = showPrivate
             ? addToolTip(privateHost.frame, owner: "Private window: nothing is saved, and agents can't see these tabs" as NSString,
@@ -144,9 +195,9 @@ final class AddressBarView: NSView {
         let dark = effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
         let fill = editing
             ? NSColor.textBackgroundColor.withAlphaComponent(dark ? 0.55 : 1)
-            : NSColor.labelColor.withAlphaComponent(hovering ? 0.085 : 0.055)
+            : NSColor.labelColor.withAlphaComponent(hovering || dropping ? 0.085 : 0.055)
         layer?.backgroundColor = fill.cgColor
-        layer?.borderWidth = editing ? 1.5 : 0
+        layer?.borderWidth = editing || dropping ? 1.5 : 0
         layer?.borderColor = NSColor.controlAccentColor.withAlphaComponent(0.75).cgColor
     }
 
@@ -196,8 +247,7 @@ final class AddressBarView: NSView {
 
     @objc private func copyLink() {
         guard let url = controller.state.activeTab?.url else { return }
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(url, forType: .string)
+        NSPasteboard.copy(url)
     }
 
     @objc private func pasteAndGo() {
@@ -218,6 +268,53 @@ final class AddressBarView: NSView {
 
     override func mouseEntered(with event: NSEvent) { hovering = true }
     override func mouseExited(with event: NSEvent) { hovering = false }
+
+    /// Development (DebugDriver `state`): the zoom chip as shown, and its middle
+    /// in points from the window's top-left; "-" while it isn't.
+    /// Development (DebugDriver): the chip for hidden parts, and where it is in the window (from its top-left).
+    var hiddenChipSummary: String {
+        guard !hiddenButton.isHidden, !isHiddenOrHasHiddenAncestor, let content = window?.contentView else { return "-" }
+        let frame = hiddenButton.convert(hiddenButton.bounds, to: nil)
+        return "\(hiddenButton.accessibilityValue() as? String ?? "?") at=\(Int(frame.midX.rounded())),\(Int((content.bounds.height - frame.midY).rounded()))"
+    }
+
+    var zoomChipSummary: String {
+        guard !zoomButton.isHidden, !isHiddenOrHasHiddenAncestor, let content = window?.contentView else { return "-" }
+        let frame = zoomButton.convert(zoomButton.bounds, to: nil)
+        return "\(zoomButton.title) at=\(Int(frame.midX.rounded())),\(Int((content.bounds.height - frame.midY).rounded()))"
+    }
+
+    // MARK: Drops
+
+    // At rest, a link, words or a file dropped on the bar go there, in the tab in
+    // front, as in Safari and Chrome (LinkDrop says what is taken). While the
+    // address is being edited, the field's editor, signed up for drags itself and
+    // in front, takes them as text.
+
+    private func takes(_ drag: NSDraggingInfo) -> Bool {
+        owns && !isEditingHere && controller.canTakeDrops && LinkDrop.carries(drag.draggingPasteboard)
+    }
+
+    override func draggingEntered(_ drag: NSDraggingInfo) -> NSDragOperation {
+        dropping = takes(drag)
+        return dropping ? .copy : []
+    }
+
+    override func draggingUpdated(_ drag: NSDraggingInfo) -> NSDragOperation {
+        dropping = takes(drag)
+        return dropping ? .copy : []
+    }
+
+    override func draggingExited(_ drag: NSDraggingInfo?) { dropping = false }
+
+    override func performDragOperation(_ drag: NSDraggingInfo) -> Bool {
+        dropping = false
+        guard takes(drag), let first = LinkDrop.items(from: drag.draggingPasteboard).first else { return false }
+        controller.openDropped([first], on: controller.state.activeTab)
+        return true
+    }
+
+    override func concludeDragOperation(_ drag: NSDraggingInfo?) { dropping = false }
 }
 
 /// The bar inside SwiftUI (the sidebar).
@@ -232,17 +329,137 @@ struct AddressBar: NSViewRepresentable {
     func updateNSView(_ view: AddressBarView, context: Context) {}
 }
 
-/// The privacy shield at the end of the bar, for the page on screen.
+/// The privacy shield at the end of the bar, for the page on screen; and
+/// before it, while the page has had a window held back, the word on that.
 struct AddressShieldSlot: View {
     let state: BrowserWindowState
+    let controller: BrowserWindowController
 
     var body: some View {
         HStack(spacing: 0) {
             Spacer(minLength: 0)
-            if let tab = state.activeTab { ShieldButton(tab: tab, state: state) }
+            if let tab = state.activeTab {
+                if !tab.blockedPopups.isEmpty { PopupButton(tab: tab, controller: controller) }
+                ShieldButton(tab: tab, state: state)
+            }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
+}
+
+/// Reader at a click: the page's article alone, in Wink's own quiet page
+/// (View › Show Reader, ⌥⌘R), and the page again. Filled, in the accent
+/// colour, while Reader is on.
+final class ReaderBarButton: NSButton {
+    private var shownOn: Bool?
+
+    func show(on: Bool) {
+        guard on != shownOn else { return }
+        shownOn = on
+        let name = on ? "Hide Reader" : "Show Reader"
+        image = NSImage(systemSymbolName: on ? "doc.plaintext.fill" : "doc.plaintext", accessibilityDescription: name)
+        symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 11, weight: .regular)
+        contentTintColor = on ? .controlAccentColor : .secondaryLabelColor
+        toolTip = name + " (⌥⌘R)"
+        setAccessibilityLabel(name)
+    }
+
+    // (The bar under it would take the click to edit the address.)
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+}
+
+/// Parts of the page are hidden (View › Hide Distracting Items…), in the bar. A
+/// click shows them all again; its menu (a right click) also offers to hide more.
+@MainActor
+final class HiddenItemsBarButton: NSButton {
+    private weak var controller: BrowserWindowController?
+    private var shownCount: Int?
+
+    init(controller: BrowserWindowController) {
+        self.controller = controller
+        super.init(frame: .zero)
+        isBordered = false
+        imagePosition = .imageOnly
+        focusRingType = .none
+        refusesFirstResponder = true  // a click on it leaves the keys where they were
+        image = NSImage(systemSymbolName: "eye.slash", accessibilityDescription: "Hidden Items")
+        symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 11, weight: .regular)
+        contentTintColor = .secondaryLabelColor
+        target = controller
+        action = #selector(BrowserWindowController.showHiddenItemsFromChip(_:))
+        let menu = NSMenu()
+        menu.addItem(withTitle: "Show Hidden Items", action: #selector(BrowserWindowController.showHiddenItemsFromChip(_:)),
+                     keyEquivalent: "").target = controller
+        menu.addItem(withTitle: "Hide More Items…", action: #selector(BrowserWindowController.hideMoreItemsFromChip(_:)),
+                     keyEquivalent: "").target = controller
+        self.menu = menu
+        setAccessibilityLabel("Hidden Items")
+        setAccessibilityHelp("Shows the parts of this page you hid")
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError() }
+
+    func show(_ count: Int) {
+        guard count != shownCount else { return }
+        shownCount = count
+        toolTip = count == 1 ? "A part of this page is hidden. Click to show it" : "\(count) parts of this page are hidden. Click to show them"
+        setAccessibilityValue(count == 1 ? "1 part hidden" : "\(count) parts hidden")
+    }
+
+    // (The bar under it would take the click to edit the address.)
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+}
+
+/// The page's zoom while it isn't actual size ("125%"), in the bar. A click
+/// goes back to actual size; its menu (a right click) zooms a step either way.
+@MainActor
+final class ZoomBarButton: NSButton, NSMenuDelegate {
+    private weak var controller: BrowserWindowController?
+    private var shown: (percent: Int, inReader: Bool)?
+
+    init(controller: BrowserWindowController) {
+        self.controller = controller
+        super.init(frame: .zero)
+        isBordered = false
+        focusRingType = .none
+        refusesFirstResponder = true  // a click on it leaves the keys where they were
+        target = controller
+        action = #selector(BrowserWindowController.actualSizeFromChip(_:))
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        for (title, step) in [("Zoom In", #selector(BrowserWindowController.zoomInFromChip(_:))),
+                              ("Zoom Out", #selector(BrowserWindowController.zoomOutFromChip(_:))),
+                              ("Actual Size", #selector(BrowserWindowController.actualSizeFromChip(_:)))] {
+            menu.addItem(withTitle: title, action: step, keyEquivalent: "").target = controller
+        }
+        menu.delegate = self
+        self.menu = menu
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError() }
+
+    func show(_ percent: Int, inReader: Bool) {
+        guard shown.map({ $0.percent != percent || $0.inReader != inReader }) ?? true else { return }
+        shown = (percent, inReader)
+        attributedTitle = NSAttributedString(string: "\(percent)%", attributes: [
+            .font: NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .medium),
+            .foregroundColor: NSColor.secondaryLabelColor,
+        ])
+        toolTip = inReader ? "Reader is zoomed to \(percent)%, for every article. Click for actual size (⌘0)"
+            : "Zoomed to \(percent)% on this site. Click for actual size (⌘0)"
+        setAccessibilityLabel("Zoom \(percent)%")
+        setAccessibilityHelp("Goes back to actual size")
+    }
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        let steps: [BrowserWindowController.ZoomStep] = [.zoomIn, .zoomOut, .actualSize]
+        for (item, step) in zip(menu.items, steps) { item.isEnabled = controller?.canZoom(step) ?? false }
+    }
+
+    // (The bar under it would take the click to edit the address.)
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 }
 
 struct PrivateBadge: View {
@@ -262,7 +479,7 @@ struct PrivateBadge: View {
 /// How the address reads at rest.
 @MainActor
 enum AddressDisplay {
-    static func text(for url: String) -> NSAttributedString {
+    static func text(for url: String, certificateProblem: Bool = false) -> NSAttributedString {
         let result = NSMutableAttributedString()
         guard !url.isEmpty, url != "about:blank" else { return result }  // the placeholder shows
         let quiet = NSColor.tertiaryLabelColor
@@ -295,7 +512,11 @@ enum AddressDisplay {
                 add(query, medium, .labelColor)
                 return finish(result)
             }
-            if scheme == "https" {
+            if scheme == "https" && certificateProblem {
+                // Reached past a certificate warning: encrypted, but to whom?
+                glyph("lock.slash.fill", .systemRed)
+                add("Not secure  ", NSFont.systemFont(ofSize: 12, weight: .medium), .systemRed)
+            } else if scheme == "https" {
                 glyph("lock.fill", quiet)
             } else if Site.isLocalDevelopment(host) {
                 glyph("laptopcomputer", quiet)
@@ -457,6 +678,12 @@ final class AddressEditor: NSObject, NSTextFieldDelegate {
         super.init()
     }
 
+    /// The bar, while it is on show (what the Share picker points at).
+    var shownBar: AddressBarView? {
+        guard let bar, bar.window != nil, !bar.isHiddenOrHasHiddenAncestor, bar.visibleRect.width > 0 else { return nil }
+        return bar
+    }
+
     func attach(_ bar: AddressBarView) {
         guard self.bar !== bar else { return }
         let previous = self.bar
@@ -511,7 +738,7 @@ final class AddressEditor: NSObject, NSTextFieldDelegate {
             }
             field.endEditing()
         }
-        if focusPage { controller?.state.activeTab?.webView?.focusContent() }
+        if focusPage { controller?.state.activeTab?.contentView?.focusContent() }
     }
 
     /// Goes where the field says: the chosen suggestion, or the text itself.
@@ -527,7 +754,7 @@ final class AddressEditor: NSObject, NSTextFieldDelegate {
         } else if !text.isEmpty {
             controller.open(text, inNewTab: false)
         } else {
-            controller.state.activeTab?.webView?.focusContent()
+            controller.state.activeTab?.contentView?.focusContent()
         }
     }
 
@@ -674,6 +901,11 @@ final class AddressEditor: NSObject, NSTextFieldDelegate {
         editor.doCommand(by: selector)
     }
 
+    /// Development (DebugDriver): the bar's zoom chip (AddressBarView.zoomChipSummary).
+    var zoomChipSummary: String { bar?.zoomChipSummary ?? "-" }
+    /// Development (DebugDriver): the bar's chip for hidden parts of the page.
+    var hiddenChipSummary: String { bar?.hiddenChipSummary ?? "-" }
+
     var debugSummary: String {
         let text = (field?.currentEditor() as? NSTextView)?.string ?? field?.stringValue ?? "-"
         let range = (field?.currentEditor() as? NSTextView)?.selectedRange()
@@ -807,7 +1039,12 @@ enum Suggestions {
             result.append(suggestion)
         }
 
-        let allTabs = AppDelegate.shared?.allTabs ?? []
+        // A private window's tabs are its own business: they are offered
+        // there and nowhere else, and it is offered no one else's.
+        let isPrivate = state?.isPrivate ?? false
+        let allTabs = (AppDelegate.shared?.allTabs ?? []).filter { tab in
+            isPrivate ? (state?.tabs.contains { $0.id == tab.id } ?? false) : !tab.isPrivate
+        }
         if text.isEmpty {
             for tab in allTabs.sorted(by: { $0.lastActive > $1.lastActive }).prefix(5) where tab.id != state?.activeTabID {
                 add(.init(kind: .tab, title: tab.displayTitle, subtitle: URLInput.display(tab.url),
@@ -816,7 +1053,8 @@ enum Suggestions {
             return Result(rows: result, completion: nil)
         }
 
-        let resolved = URLInput.resolve(text, searchEngine: engine)
+        let resolution = URLInput.resolution(text, searchEngine: engine)
+        let resolved = resolution.url
         let isSearch = resolved == engine.searchURL(for: text)
         let history = (state?.isPrivate ?? false) ? [] : HistoryStore.shared.search(text, limit: 8)
 
@@ -845,7 +1083,8 @@ enum Suggestions {
         if isSearch {
             add(.init(kind: .search, title: text, subtitle: "Search \(engine.displayName)", value: resolved, hint: "Search"))
         } else {
-            add(.init(kind: .url, title: URLInput.display(resolved), subtitle: resolved, value: resolved, hint: "Open"))
+            add(.init(kind: .url, title: URLInput.display(resolved), subtitle: resolved, value: resolved, hint: "Open",
+                      schemeAssumed: resolution.schemeAssumed))
         }
         let lower = text.lowercased()
         for tab in allTabs where tab.title.lowercased().contains(lower) || tab.url.lowercased().contains(lower) {
@@ -855,11 +1094,17 @@ enum Suggestions {
                       value: "tab:\(tab.id)", hint: "Switch to Tab", tab: tab))
             seen.insert(key(tab.url))  // don't repeat an open tab as a history row
         }
-        // Bookmarks (brought over from another browser) come before history.
+        // Bookmarks (Wink's own, ⌘D, and those brought over from another browser) come before history.
         for bookmark in HistoryStore.shared.searchBookmarks(text, limit: 3) {
             if result.count >= maxRows - 3 { break }
             add(.init(kind: .bookmark, title: bookmark.title.isEmpty ? URLInput.display(bookmark.url) : bookmark.title,
                       subtitle: URLInput.display(bookmark.url), value: bookmark.url, hint: "Open"))
+        }
+        // Then the pages kept to read later (the unread first); choosing one marks it read, as the menu does.
+        for page in HistoryStore.shared.searchReadingList(text, limit: 2) where page.url != state?.activeTab?.url {
+            if result.count >= maxRows - 3 { break }
+            add(.init(kind: .readingList, title: page.title.isEmpty ? URLInput.display(page.url) : page.title,
+                      subtitle: URLInput.display(page.url), value: page.url, hint: "Open"))
         }
         for entry in history where entry.url != state?.activeTab?.url {
             if result.count >= maxRows - 2 { break }
@@ -900,6 +1145,10 @@ enum Suggestions {
             if let tab = suggestion.tab { AppDelegate.shared?.reveal(tab) }
         case .ask:
             controller.askWinky(suggestion.title)
+        case .url where suggestion.schemeAssumed:
+            controller.show(suggestion.value, inNewTab: inNewTab, schemeAssumed: true)
+        case .readingList:
+            ReadingList.shared.open(suggestion.value, in: controller, inNewTab: inNewTab)
         case .url, .search, .history, .bookmark:
             controller.open(suggestion.value, inNewTab: inNewTab)
         }

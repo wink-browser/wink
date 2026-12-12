@@ -50,8 +50,10 @@ private struct WelcomeCard: View {
                     }
                 }
                 .id(model.step)
-                .transition(.asymmetric(insertion: .opacity.combined(with: .offset(x: 18)),
-                                        removal: .opacity.combined(with: .offset(x: -18))))
+                // (With Reduce Motion on, one step fades into the next without sliding: Motion.)
+                .transition(Motion.shared.reduced ? .opacity
+                            : .asymmetric(insertion: .opacity.combined(with: .offset(x: 18)),
+                                          removal: .opacity.combined(with: .offset(x: -18))))
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                 footer
             }

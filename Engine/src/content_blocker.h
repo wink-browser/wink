@@ -58,14 +58,20 @@ class ContentBlocker {
 
   // HTTPS upgrade policy for a top-level http:// navigation to |host|.
   bool ShouldUpgradeToHttps(std::string_view host) const;
-  void NoteUpgraded(std::string_view host);
-  bool WasUpgraded(std::string_view host) const;
-  void ClearUpgraded(std::string_view host);
   void AllowInsecureHost(std::string_view host);
   bool IsInsecureHostAllowed(std::string_view host) const;
 
   void SetAllowlistedSites(const std::vector<std::string>& sites);
   bool IsSiteAllowlisted(std::string_view first_party_host) const;
+
+  // |url| without the click identifiers ad networks add to links to follow a
+  // person from site to site (fbclid, gclid, msclkid…), as Safari, Firefox and
+  // Brave take them out. Campaign tags (utm_…) and the rest of the address
+  // stay exactly as written. Returns |url| itself when there's nothing to take.
+  static std::string WithoutTrackingParameters(std::string_view url);
+  // Whether a page at |host| is loaded without them: tracker blocking is on,
+  // and not turned off for that site.
+  bool ShouldStripTrackingParameters(std::string_view host) const;
 
   std::atomic<bool> blocking_enabled{true};
   std::atomic<bool> https_upgrades_enabled{true};
@@ -86,7 +92,6 @@ class ContentBlocker {
   std::shared_ptr<const RuleSet> rules_;
   DomainSet allowlist_;
   DomainSet insecure_allowed_;
-  DomainSet upgraded_;
 };
 
 }  // namespace wink

@@ -34,6 +34,25 @@ final class PassthroughHostingView<Content: View>: NSHostingView<Content> {
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 }
 
+/// Holds the cards over the page. While a page's own question is up
+/// (PageDialog) it has the keys the page had: Return answers, Escape cancels,
+/// as with the system alert such a question used to be.
+final class PromptHostView: NSHostingView<PromptStackView> {
+    /// Return (true) or Escape (false) was pressed; whether a card took it.
+    var answer: ((Bool) -> Bool)?
+
+    override var acceptsFirstResponder: Bool { true }
+
+    override func keyDown(with event: NSEvent) {
+        switch event.keyCode {
+        case 36, 76: if answer?(true) == true { return }  // Return, Enter
+        case 53: if answer?(false) == true { return }      // Escape
+        default: break
+        }
+        super.keyDown(with: event)
+    }
+}
+
 /// Root of a browser window. Manual frame layout keeps resizing cheap and
 /// predictable around the Chromium view.
 @MainActor
@@ -63,6 +82,17 @@ final class BrowserRootView: NSView {
     private var state: BrowserWindowState { controller.state }
     private var settings: WinkSettings { WinkSettings.shared }
     private var tabsOnTop: Bool { settings.tabPlacement == .top }
+
+    /// The window's views are offered a key equivalent before the menu bar, and this view before any view in
+    /// it, the page included: the browser's own keys are taken here (MainMenu.performBrowserShortcut).
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if MainMenu.performBrowserShortcut(event, inPageFullscreen: state.contentFullscreen) { return true }
+        return super.performKeyEquivalent(with: event)
+    }
+
+    /// The list that shows the window's tabs, and the hosting view it is in.
+    var tabList: TabList { tabsOnTop ? .strip : .sidebar }
+    var tabListHost: NSView { tabsOnTop ? tabStripHost : sidebarHost }
 
     init(controller: BrowserWindowController) {
         self.controller = controller
@@ -112,6 +142,9 @@ final class BrowserRootView: NSView {
         })
         tabStripHost.safeAreaRegions = []
         addSubview(tabStripHost)
+        // (Wink hears where a tab dragged from either list was let go of.)
+        TabDrag.watch(sidebarHost)
+        TabDrag.watch(tabStripHost)
 
         sidebarResizer.onDrag = { [weak self] delta in
             guard let self else { return }
@@ -309,8 +342,8 @@ final class BrowserRootView: NSView {
 final class SidebarHeaderView: NSView {
     unowned let controller: BrowserWindowController
     private var loop: ObservationLoop?
-    private let back = SidebarHeaderView.button("chevron.left", "Back (⌘[)")
-    private let forward = SidebarHeaderView.button("chevron.right", "Forward (⌘])")
+    private let back = SidebarHeaderView.historyButton("chevron.left", "Back (⌘[). Hold for earlier pages.")
+    private let forward = SidebarHeaderView.historyButton("chevron.right", "Forward (⌘]). Hold for later pages.")
     private let reload = SidebarHeaderView.button("arrow.clockwise", "Reload (⌘R)")
     private let toggle = SidebarHeaderView.button("sidebar.left", "Toggle Sidebar (⌘S)")
 
@@ -322,8 +355,10 @@ final class SidebarHeaderView: NSView {
         addSubview(drag)
         for button in [toggle, back, forward, reload] { addSubview(button) }
         toggle.target = self; toggle.action = #selector(toggleSidebar)
-        back.target = self; back.action = #selector(goBack)
-        forward.target = self; forward.action = #selector(goForward)
+        back.target = self; back.action = #selector(goBack(_:))
+        forward.target = self; forward.action = #selector(goForward(_:))
+        back.menuProvider = { [weak controller] in controller?.historyMenu(forward: false) }
+        forward.menuProvider = { [weak controller] in controller?.historyMenu(forward: true) }
         reload.target = self; reload.action = #selector(reloadOrStop)
         loop = ObservationLoop(track: { [weak self] in
             guard let tab = self?.controller.state.activeTab else { return }
@@ -339,9 +374,21 @@ final class SidebarHeaderView: NSView {
     override var mouseDownCanMoveWindow: Bool { true }
 
     static func button(_ symbol: String, _ tooltip: String) -> NSButton {
+        style(NSButton(), symbol, tooltip)
+    }
+
+    /// Back or Forward: see HistoryButton.
+    static func historyButton(_ symbol: String, _ tooltip: String) -> HistoryButton {
+        style(HistoryButton(), symbol, tooltip)
+    }
+
+    private static func style<Button: NSButton>(_ button: Button, _ symbol: String, _ tooltip: String) -> Button {
         let config = NSImage.SymbolConfiguration(pointSize: 13, weight: .medium)
-        let image = NSImage(systemSymbolName: symbol, accessibilityDescription: tooltip)?.withSymbolConfiguration(config)
-        let button = NSButton(image: image ?? NSImage(), target: nil, action: nil)
+        // The name for VoiceOver is the action, not the whole tooltip.
+        let name = tooltip.components(separatedBy: " (").first ?? tooltip
+        button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: name)?.withSymbolConfiguration(config)
+        button.imagePosition = .imageOnly
+        button.title = ""
         button.isBordered = false
         button.bezelStyle = .regularSquare
         button.contentTintColor = .secondaryLabelColor
@@ -367,15 +414,97 @@ final class SidebarHeaderView: NSView {
         forward.isEnabled = tab?.canGoForward ?? false
         let symbol = tab?.isLoading == true ? "xmark" : "arrow.clockwise"
         let config = NSImage.SymbolConfiguration(pointSize: 13, weight: .medium)
-        reload.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?.withSymbolConfiguration(config)
+        // (Named for VoiceOver each time, as the button was first made: an image without a name leaves it nameless.)
+        reload.image = NSImage(systemSymbolName: symbol, accessibilityDescription: tab?.isLoading == true ? "Stop" : "Reload")?
+            .withSymbolConfiguration(config)
         reload.toolTip = tab?.isLoading == true ? "Stop (⌘.)" : "Reload (⌘R)"
     }
 
     @objc private func toggleSidebar() { controller.toggleSidebar() }
-    @objc private func goBack() { controller.goBack() }
-    @objc private func goForward() { controller.goForward() }
+    @objc private func goBack(_ sender: Any?) { controller.goBack(as: (sender as? HistoryButton)?.click) }
+    @objc private func goForward(_ sender: Any?) { controller.goForward(as: (sender as? HistoryButton)?.click) }
     @objc private func reloadOrStop() {
         if controller.state.activeTab?.isLoading == true { controller.stopLoading() } else { controller.reload() }
+    }
+}
+
+/// Back or Forward. A click goes one page. Holding the button down, pulling
+/// down from it, or a right click lists the pages further along, the way
+/// every Mac browser's does.
+final class HistoryButton: NSButton {
+    /// The list to show; nil or empty when there is nowhere to go.
+    var menuProvider: (() -> NSMenu?)?
+    /// Takes the list in place of the screen: a test's headless Wink has
+    /// nowhere to pop a menu up, and one popped up would wait for a click.
+    @MainActor static var present: ((NSMenu, HistoryButton) -> Void)?
+    /// The click that sends the action, while it is sent: nil when VoiceOver or the keyboard presses the
+    /// button. (⌘-clicked or middle-clicked, the page opens in a new tab: `goBack(as:)`.)
+    private(set) var click: NSEvent?
+
+    private func send(for click: NSEvent) {
+        self.click = click
+        defer { self.click = nil }
+        sendAction(action, to: target)
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        guard isEnabled, let window else { return }
+        highlight(true)
+        defer { highlight(false) }
+        var deadline = Date().addingTimeInterval(0.35)
+        var inside = true
+        while true {
+            guard let next = window.nextEvent(matching: [.leftMouseUp, .leftMouseDragged], until: deadline,
+                                              inMode: .eventTracking, dequeue: true) else {
+                // Still held on the button: the list. (Held but moved off it is a
+                // click being called off, and with nothing to list this is an
+                // ordinary button: either way, only the mouse coming up ends it.)
+                if inside, showMenu() { return }
+                deadline = .distantFuture
+                continue
+            }
+            let point = convert(next.locationInWindow, from: nil)
+            if next.type == .leftMouseUp {
+                if bounds.contains(point) { send(for: next) }
+                return
+            }
+            if point.y > bounds.maxY + 3, showMenu() { return }  // pulled down
+            inside = bounds.contains(point)
+            highlight(inside)
+        }
+    }
+
+    /// The middle button: the click's page in a new tab (the action reads the click), as in Chrome.
+    override func otherMouseDown(with event: NSEvent) {
+        guard event.buttonNumber == MouseButtons.middle, isEnabled, let window else { return super.otherMouseDown(with: event) }
+        highlight(true)
+        defer { highlight(false) }
+        while let next = window.nextEvent(matching: [.otherMouseUp, .otherMouseDragged]) {
+            guard next.buttonNumber == MouseButtons.middle else { continue }
+            let inside = bounds.contains(convert(next.locationInWindow, from: nil))
+            if next.type == .otherMouseUp {
+                if inside { send(for: next) }
+                return
+            }
+            highlight(inside)
+        }
+    }
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        isEnabled ? menuProvider?() : nil
+    }
+
+    /// Shows the list under the button and returns once it has closed; false
+    /// when there is nothing to list.
+    private func showMenu() -> Bool {
+        guard let menu = menuProvider?(), !menu.items.isEmpty else { return false }
+        highlight(false)
+        if let present = Self.present {
+            present(menu, self)
+        } else {
+            menu.popUp(positioning: nil, at: NSPoint(x: 0, y: bounds.maxY + 6), in: self)
+        }
+        return true
     }
 }
 

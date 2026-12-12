@@ -23,6 +23,7 @@
     _enabledFeatures = @[];
     _switches = @{};
     _profilePreferences = @{};
+    _browserPreferences = @{};
     _keychainServiceName = @"Wink Safe Storage";
     _keychainAccountName = @"Wink";
   }
@@ -100,6 +101,16 @@ class WinkBrowserApp : public CefApp, public CefBrowserProcessHandler {
  public:
   CefRefPtr<CefBrowserProcessHandler> GetBrowserProcessHandler() override { return this; }
 
+  // Wink's own pages (Reader: WinkWebView -initWithFrame:profile:ownPage:…). Every
+  // process registers the same schemes: Helper/helper_main.mm does too.
+  void OnRegisterCustomSchemes(CefRawPtr<CefSchemeRegistrar> registrar) override {
+    registrar->AddCustomScheme("wink-reader", CEF_SCHEME_OPTION_STANDARD | CEF_SCHEME_OPTION_SECURE |
+                                                  CEF_SCHEME_OPTION_DISPLAY_ISOLATED);
+    // A tab's Back and Forward, built again (WinkWebView -initWithFrame:profile:history:current:).
+    registrar->AddCustomScheme("wink-restore", CEF_SCHEME_OPTION_STANDARD | CEF_SCHEME_OPTION_SECURE |
+                                                   CEF_SCHEME_OPTION_DISPLAY_ISOLATED);
+  }
+
   void OnBeforeCommandLineProcessing(const CefString& process_type,
                                      CefRefPtr<CefCommandLine> command_line) override {
     if (!process_type.empty()) return;  // browser process only
@@ -110,6 +121,33 @@ class WinkBrowserApp : public CefApp, public CefBrowserProcessHandler {
     command_line->AppendSwitch("disable-domain-reliability");
     command_line->AppendSwitch("no-pings");
     command_line->AppendSwitch("disable-background-networking");
+    // The component updater still asks Google's update server about parts it
+    // wants on demand (a list of on-device AI models, at every launch),
+    // whatever the switches above say. Inside Wink that server's name does
+    // not resolve: the question is never sent, and no web page needs it.
+    // The same goes for the engine's "is this Wi-Fi asking you to sign in?"
+    // check, which it makes after a certificate error: switched off by a
+    // preference (EngineConfiguration), and unreachable should that ever change.
+    NSString* resolver_rules = @"MAP update.googleapis.com ~NOTFOUND, MAP connectivitycheck.gstatic.com ~NOTFOUND";
+    if (config.switches[@"host-resolver-rules"].length) {
+      // A test run's own rules come first, and the first rule that fits wins:
+      // a test may point these names at itself to see whether they are asked.
+      resolver_rules = [NSString stringWithFormat:@"%@, %@", config.switches[@"host-resolver-rules"], resolver_rules];
+    }
+    command_line->AppendSwitchWithValue("host-resolver-rules", wink::ToCef(resolver_rules));
+    // A server that asks for a name and password is answered by Wink's own
+    // prompt (WinkWebViewDelegate). Without this Chromium waits for a dialog
+    // of its own that this kind of browser never shows, and the page fails.
+    command_line->AppendSwitch("disable-chrome-login-prompt");
+    // A window a page opens by itself, with no click behind it, is Wink's to
+    // hold back: the app does, and says so where the user can still open it
+    // (WinkWebViewDelegate's createWebViewForPopup, with userGesture NO).
+    // Chromium's own blocker would drop such a window before anyone heard of
+    // it. Only that goes: a frame from another site still can't send the whole
+    // page elsewhere without a click. That is Chromium's site setting for
+    // "pop-ups and redirects", which stays as it is. (Setting it to "allow"
+    // would let the windows through as well, and the redirects with them.)
+    command_line->AppendSwitch("disable-popup-blocking");
 #if defined(WINK_DEV_MOCK_KEYCHAIN)
     // Ad-hoc signed dev builds change identity on every build, which would
     // trigger a Keychain prompt each launch. Release builds use the Keychain.
@@ -129,13 +167,27 @@ class WinkBrowserApp : public CefApp, public CefBrowserProcessHandler {
                                    command_line->GetSwitchValue("enable-features"))));
     }
     [config.switches enumerateKeysAndObjectsUsingBlock:^(NSString* name, NSString* value, BOOL*) {
+      if ([name isEqualToString:@"host-resolver-rules"]) return;  // merged above
       if (value.length) command_line->AppendSwitchWithValue(wink::ToCef(name), wink::ToCef(value));
       else command_line->AppendSwitch(wink::ToCef(name));
     }];
   }
 
   void OnContextInitialized() override {
+    CefRefPtr<CefPreferenceManager> browser_preferences = CefPreferenceManager::GetGlobalPreferenceManager();
+    [g_configuration.browserPreferences enumerateKeysAndObjectsUsingBlock:^(NSString* name, id value, BOOL*) {
+      CefString error;
+      if (!browser_preferences || !browser_preferences->CanSetPreference(wink::ToCef(name)) ||
+          !browser_preferences->SetPreference(wink::ToCef(name), wink::ToCefValue(value), error)) {
+        NSLog(@"[wink] browser preference %@ is not settable in this engine build %@", name, wink::ToNS(error));
+      }
+    }];
     wink::ApplyProfilePreferences(CefRequestContext::GetGlobalContext());
+    wink::InstallSwipeNavigation();
+    // A certificate the user accepted by hand ("visit anyway") is accepted
+    // until Wink quits. Chromium would keep that choice on disk for a week;
+    // forget what an earlier run accepted, before any page loads.
+    CefRequestContext::GetGlobalContext()->ClearCertificateExceptions(nullptr);
     g_context_ready = YES;
     NSArray<WinkVoidBlock>* queue = [g_ready_queue copy];
     [g_ready_queue removeAllObjects];

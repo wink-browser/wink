@@ -11,8 +11,8 @@ import SwiftUI
 @MainActor
 final class TopBarView: NSView {
     unowned let controller: BrowserWindowController
-    private let back = SidebarHeaderView.button("chevron.left", "Back (⌘[)")
-    private let forward = SidebarHeaderView.button("chevron.right", "Forward (⌘])")
+    private let back = SidebarHeaderView.historyButton("chevron.left", "Back (⌘[). Hold for earlier pages.")
+    private let forward = SidebarHeaderView.historyButton("chevron.right", "Forward (⌘]). Hold for later pages.")
     private let reload = SidebarHeaderView.button("arrow.clockwise", "Reload (⌘R)")
     private let address: AddressBarView
     private let tools: NSHostingView<TopBarTools>
@@ -34,8 +34,10 @@ final class TopBarView: NSView {
         tools.safeAreaRegions = []
         addSubview(address)
         addSubview(tools)
-        back.target = self; back.action = #selector(goBack)
-        forward.target = self; forward.action = #selector(goForward)
+        back.target = self; back.action = #selector(goBack(_:))
+        back.menuProvider = { [weak controller] in controller?.historyMenu(forward: false) }
+        forward.menuProvider = { [weak controller] in controller?.historyMenu(forward: true) }
+        forward.target = self; forward.action = #selector(goForward(_:))
         reload.target = self; reload.action = #selector(reloadOrStop)
         loop = ObservationLoop(track: { [weak self] in
             // What changes the tools' width: who is connected, downloads, a ready update.
@@ -92,12 +94,14 @@ final class TopBarView: NSView {
         forward.isEnabled = tab?.canGoForward ?? false
         let symbol = tab?.isLoading == true ? "xmark" : "arrow.clockwise"
         let config = NSImage.SymbolConfiguration(pointSize: 13, weight: .medium)
-        reload.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?.withSymbolConfiguration(config)
+        // (Named for VoiceOver each time, as the button was first made: an image without a name leaves it nameless.)
+        reload.image = NSImage(systemSymbolName: symbol, accessibilityDescription: tab?.isLoading == true ? "Stop" : "Reload")?
+            .withSymbolConfiguration(config)
         reload.toolTip = tab?.isLoading == true ? "Stop (⌘.)" : "Reload (⌘R)"
     }
 
-    @objc private func goBack() { controller.goBack() }
-    @objc private func goForward() { controller.goForward() }
+    @objc private func goBack(_ sender: Any?) { controller.goBack(as: (sender as? HistoryButton)?.click) }
+    @objc private func goForward(_ sender: Any?) { controller.goForward(as: (sender as? HistoryButton)?.click) }
     @objc private func reloadOrStop() {
         if controller.state.activeTab?.isLoading == true { controller.stopLoading() } else { controller.reload() }
     }
@@ -111,7 +115,7 @@ struct TopBarTools: View {
     var body: some View {
         HStack(spacing: 6) {
             AgentsButton(state: state, controller: controller, maxWidth: 200)
-            BrowserToolButtons()
+            BrowserToolButtons(state: state)
         }
         .frame(height: 30)
     }
@@ -173,7 +177,8 @@ struct TabStripView: View {
     let controller: BrowserWindowController
     /// Reports how far the tabs reach, so the host can let the rest drag the window.
     let onContentWidth: (CGFloat) -> Void
-    @State private var dragging: UUID?
+    /// A link, words or a file over the strip, off the tabs: let go of, they open in a new tab.
+    @State private var linkOverList = false
 
     var body: some View {
         GeometryReader { proxy in
@@ -184,15 +189,15 @@ struct TabStripView: View {
                         ForEach(state.pinnedTabs) { tab in
                             StripPinnedTab(tab: tab, isActive: tab.id == state.activeTabID, controller: controller)
                                 .id(tab.id)
-                                .modifier(TabReordering(tab: tab, state: state, controller: controller, dragging: $dragging))
+                                .modifier(TabDragging(tab: tab, controller: controller, list: .strip))
                         }
                         ForEach(state.userTabs) { tab in
                             StripTab(tab: tab, isActive: tab.id == state.activeTabID, width: layout.tabWidth,
                                      controller: controller)
                                 .id(tab.id)
-                                .modifier(TabReordering(tab: tab, state: state, controller: controller, dragging: $dragging))
+                                .modifier(TabDragging(tab: tab, controller: controller, list: .strip))
                         }
-                        StripNewTabButton(controller: controller)
+                        StripNewTabButton(controller: controller, droppingHere: linkOverList)
                         let groups = AgentTabGroup.groups(state.agentTabs)
                         if !groups.isEmpty {
                             Rectangle().fill(Theme.hairline)
@@ -210,6 +215,8 @@ struct TabStripView: View {
                     }
                     .frame(height: proxy.size.height)
                 }
+                // (On the scroll view, behind the tabs, which take what is dropped on them.)
+                .onDrop(of: LinkDrop.kinds, delegate: NewTabDropDelegate(controller: controller, linkOver: $linkOverList))
                 .onChange(of: state.activeTabID) { _, id in
                     guard let id else { return }
                     withAnimation(.easeOut(duration: 0.2)) { scroller.scrollTo(id) }
@@ -225,24 +232,6 @@ struct TabStripView: View {
     private struct ContentWidthKey: PreferenceKey {
         static let defaultValue: CGFloat = 0
         static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = max(value, nextValue()) }
-    }
-}
-
-/// Drag a tab onto another to move it there, as in the sidebar.
-private struct TabReordering: ViewModifier {
-    let tab: Tab
-    let state: BrowserWindowState
-    let controller: BrowserWindowController
-    @Binding var dragging: UUID?
-
-    func body(content: Content) -> some View {
-        content
-            .onDrag {
-                dragging = tab.id
-                return NSItemProvider(object: tab.id.uuidString as NSString)
-            }
-            .onDrop(of: [.text], delegate: TabDropDelegate(target: tab, state: state, controller: controller,
-                                                           dragging: $dragging))
     }
 }
 
@@ -272,6 +261,7 @@ struct StripTab: View {
                     .lineLimit(1)
                 Spacer(minLength: 2)
                 if width >= 150 { TabBadges(tab: tab) }
+                TabAsksMark(tab: tab)
                 TabAudioButton(tab: tab)
                 if hovering { TabCloseButton(tab: tab, controller: controller) }
             }
@@ -285,6 +275,8 @@ struct StripTab: View {
         .contentShape(Rectangle())
         .onHover { hovering = $0 }
         .onTapGesture { controller.select(tab) }
+        .closesOnMiddleClick(tab, controller: controller)
+        .tabAccessibility(tab, isActive: isActive, controller: controller)
         .contextMenu { TabContextMenu(tab: tab, controller: controller) }
         .help(tab.displayTitle)
     }
@@ -309,6 +301,8 @@ struct StripPinnedTab: View {
             .contentShape(Rectangle())
             .onHover { hovering = $0 }
             .onTapGesture { controller.select(tab) }
+            .closesOnMiddleClick(tab, controller: controller)
+            .tabAccessibility(tab, isActive: isActive, controller: controller)
             .contextMenu { TabContextMenu(tab: tab, controller: controller) }
             .help(tab.displayTitle)
     }
@@ -316,6 +310,8 @@ struct StripPinnedTab: View {
 
 struct StripNewTabButton: View {
     let controller: BrowserWindowController
+    /// Something dropped now would open in a new tab (NewTabDropDelegate).
+    var droppingHere = false
     @State private var hovering = false
 
     var body: some View {
@@ -324,13 +320,16 @@ struct StripNewTabButton: View {
             .foregroundStyle(.secondary)
             .frame(width: TabStripLayout.newTabWidth, height: TabStripLayout.tabHeight)
             .background(RoundedRectangle(cornerRadius: Theme.rowRadius, style: .continuous)
-                .fill(hovering ? Theme.rowHover : .clear))
+                .fill(hovering || droppingHere ? Theme.rowHover : .clear))
+            .modifier(DropRing(shown: droppingHere))
+            .modifier(TabRowFrame(id: controller.newTabRowID, list: .strip))
             .contentShape(Rectangle())
             .onHover { hovering = $0 }
             .onTapGesture { CommandBarController.shared.show(for: controller, mode: .newTab) }
             .help("New Tab (⌘T)")
             .accessibilityLabel("New Tab")
             .accessibilityAddTraits(.isButton)
+            .accessibilityAction { CommandBarController.shared.show(for: controller, mode: .newTab) }
     }
 }
 
@@ -364,6 +363,7 @@ struct StripGroupChip: View {
             .foregroundStyle(.secondary)
             .opacity(hovering ? 1 : 0)
             .help("Close \(group.owner)'s tabs")
+            .accessibilityLabel("Close \(group.owner)'s Tabs")
         }
         .padding(.leading, 6).padding(.trailing, 4)
         .frame(width: Self.width(for: group.owner), height: TabStripLayout.tabHeight, alignment: .leading)

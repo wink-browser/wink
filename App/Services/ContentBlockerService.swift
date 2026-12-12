@@ -25,8 +25,11 @@ final class ContentBlockerService {
 
     /// Applies cookie preferences to live profiles after a settings change.
     func applyProfilePreferences(to profiles: [WinkProfile]) {
+        let preferences = PrivacyPreferences.chromiumPreferences(for: WinkSettings.shared)
+        // ...and to the profiles still to come (a private window opened later).
+        EngineConfiguration.current?.profilePreferences = preferences
         for profile in profiles {
-            for (name, value) in PrivacyPreferences.chromiumPreferences(for: WinkSettings.shared) {
+            for (name, value) in preferences {
                 var error: NSString?
                 _ = profile.setPreference(name, value: value, error: &error)
             }
@@ -41,20 +44,48 @@ final class ContentBlockerService {
         apply()
     }
 
-    /// Deletes everything Wink knows about a site: cookies, storage, history.
+    /// Deletes everything Wink knows about a site: cookies, storage, history,
+    /// closed tabs, icon, zoom, the engine's records of it, and the caches.
     func forget(site: String, tab: Tab) {
         let alert = NSAlert()
         alert.messageText = "Forget \(site)?"
-        alert.informativeText = "Wink will delete this site's cookies, storage, cache and history. You'll be signed out."
+        alert.informativeText = "Wink will delete this site's cookies, storage, cache and history, and forget what you let it use. You'll be signed out."
         alert.addButton(withTitle: "Forget")
         alert.addButton(withTitle: "Cancel")
         guard alert.runModal() == .alertFirstButtonReturn else { return }
+        forgetNow(site: site, tab: tab)
+    }
+
+    /// The forgetting itself, without the question.
+    func forgetNow(site: String, tab: Tab) {
+        let matches: (String) -> Bool = { $0 == site || $0.hasSuffix("." + site) }
         tab.profile.deleteCookies(forDomain: site) { _ in }
+        // Storage is kept per origin: the page's own, the usual ones, and every
+        // one of the site's the history knows (subdomains and ports too),
+        // read before its visits go.
+        var origins = [PrivacyActions.originOf(tab.url)]
+        for origin in ["https://\(site)", "https://www.\(site)", "http://\(site)", "http://www.\(site)"]
+            + HistoryStore.shared.origins(ofSite: site) where !origins.contains(origin) {
+            origins.append(origin)
+        }
         HistoryStore.shared.deleteSite(site)
+        RecentlyClosed.shared.forget(where: matches)
+        DownloadManager.shared.clearFinished { matches($0.site) }  // (off the list; the files stay)
+        PrivacyActions.forgetTabHistory { matches(Site.host(of: $0.url)) }
+        FaviconCache.shared.forget(where: matches)
+        SiteZoom.forget(where: matches)
+        HiddenItems.shared.forget(where: matches)
+        SiteEngagement.forget(where: matches)
+        SitePermissions.shared.forget(where: matches, in: tab.profile)
+        // The caches can't be cleared by site, so they go whole (which costs
+        // other sites a download, nothing more), with the engine's compiled
+        // copies of scripts, which name them.
+        tab.profile.clearBrowsingData(.cache) {}
         Task { @MainActor in
-            for origin in ["https://\(site)", "https://www.\(site)", "http://\(site)"] {
+            for origin in origins {
                 _ = try? await tab.cdp.send("Storage.clearDataForOrigin", ["origin": origin, "storageTypes": "all"])
             }
+            _ = try? await tab.cdp.send("Network.clearBrowserCache")
             tab.reload()
         }
     }

@@ -11,6 +11,10 @@ let launchStart = Date()
 
 MainActor.assumeIsolated {
     AppDelegate.launchStart = launchStart
+    // A hidden Wink (a test's, or an agent's headless one) never meets what
+    // AppKit kept of an earlier run: after a crash, AppKit would otherwise stop
+    // to ask, in an alert of its own, whether to reopen the windows.
+    if DebugDriver.isHeadless { UserDefaults.standard.register(defaults: ["ApplePersistenceIgnoreState": true]) }
     guard WinkRuntime.loadEngineLibrary() else {
         FileHandle.standardError.write("Wink: failed to load the Chromium engine framework.\n".data(using: .utf8)!)
         exit(1)
@@ -20,6 +24,7 @@ MainActor.assumeIsolated {
     let paths = WinkPaths.shared
     paths.prepare()
     PrivacyActions.performPendingWipe(paths: paths)
+    PrivacyActions.removeChromiumHistory(paths: paths)
     // Listed before the engine starts, which makes this launch's copy of the app.
     let staleClones = CodeSignClones.leftovers()
 

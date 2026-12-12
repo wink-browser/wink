@@ -92,14 +92,33 @@ int main() {
   EXPECT(blocker.ShouldUpgradeToHttps("example.com"));
   EXPECT(!blocker.ShouldUpgradeToHttps("localhost"));
   EXPECT(!blocker.ShouldUpgradeToHttps("192.168.0.4"));
-  blocker.NoteUpgraded("legacy.example");
-  EXPECT(blocker.WasUpgraded("legacy.example"));
-  blocker.ClearUpgraded("legacy.example");
-  EXPECT(!blocker.WasUpgraded("legacy.example"));
   blocker.AllowInsecureHost("legacy.example");
   EXPECT(!blocker.ShouldUpgradeToHttps("legacy.example"));
   blocker.https_upgrades_enabled = false;
   EXPECT(!blocker.ShouldUpgradeToHttps("example.com"));
+
+  // Click identifiers come out of a page's address; the rest stays as written
+  auto clean = [](const char* url) { return ContentBlocker::WithoutTrackingParameters(url); };
+  EXPECT(clean("https://a.com/?fbclid=1") == "https://a.com/");
+  EXPECT(clean("https://a.com/p?x=1&fbclid=2&y=3#f") == "https://a.com/p?x=1&y=3#f");
+  EXPECT(clean("https://a.com/p?gclid=1&utm_source=news") == "https://a.com/p?utm_source=news");
+  EXPECT(clean("http://a.com/p?FBCLID=1&MsClkId=2") == "http://a.com/p");
+  EXPECT(clean("https://a.com/p?fbclid") == "https://a.com/p");
+  EXPECT(clean("https://a.com/p?a=1&&fbclid=2&") == "https://a.com/p?a=1");
+  EXPECT(clean("https://a.com/p?fbclid=1#?gclid=2") == "https://a.com/p#?gclid=2");
+  EXPECT(clean("https://a.com/p#?fbclid=1") == "https://a.com/p#?fbclid=1");  // in the fragment
+  EXPECT(clean("https://a.com/p?fbclidx=1&x=fbclid") == "https://a.com/p?fbclidx=1&x=fbclid");
+  EXPECT(clean("https://a.com/p?q=a%26fbclid%3D1") == "https://a.com/p?q=a%26fbclid%3D1");
+  EXPECT(clean("https://a.com/p?a=1&&b=2") == "https://a.com/p?a=1&&b=2");  // untouched when nothing goes
+  EXPECT(clean("ftp://a.com/p?fbclid=1") == "ftp://a.com/p?fbclid=1");
+  EXPECT(clean("https://user:pw@a.com:8443/p?_hsenc=x&id=7") == "https://user:pw@a.com:8443/p?id=7");
+  EXPECT(blocker.ShouldStripTrackingParameters("news.site"));
+  blocker.SetAllowlistedSites({"news.site"});
+  EXPECT(!blocker.ShouldStripTrackingParameters("www.news.site"));
+  blocker.SetAllowlistedSites({});
+  blocker.blocking_enabled = false;
+  EXPECT(!blocker.ShouldStripTrackingParameters("news.site"));
+  blocker.blocking_enabled = true;
 
   std::printf("%d checks, %d failures\n", checks, failures);
   return failures == 0 ? 0 : 1;

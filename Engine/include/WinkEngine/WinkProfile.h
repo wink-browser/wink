@@ -8,6 +8,8 @@ typedef NS_OPTIONS(NSUInteger, WinkBrowsingDataTypes) {
   WinkBrowsingDataCache = 1 << 1,
   WinkBrowsingDataHTTPAuth = 1 << 2,
   WinkBrowsingDataConnections = 1 << 3,
+  /// Certificates the user accepted by hand ("visit anyway").
+  WinkBrowsingDataCertificateExceptions = 1 << 4,
   WinkBrowsingDataAll = 0xFF,
 };
 
@@ -58,6 +60,11 @@ NS_SWIFT_UI_ACTOR
 /// Deletes cookies for every host matching `domain` (and its subdomains).
 - (void)deleteCookiesForDomain:(NSString *)domain
                     completion:(nullable void (^)(NSInteger deletedCount))completion;
+/// Deletes the cookies set at `date` or later, as Chrome clears cookies for a
+/// time. A cookie a site sets again unchanged keeps the time it was first set;
+/// one it changes is set anew.
+- (void)deleteCookiesCreatedSince:(NSDate *)date
+                       completion:(nullable void (^)(NSInteger deletedCount))completion;
 /// Lists cookie domains (for the privacy report); no values are exposed.
 - (void)cookieDomainsWithCompletion:(void (^)(NSArray<NSString *> *domains))completion;
 /// Adds cookies to this profile (importing logins from another browser).
@@ -66,6 +73,22 @@ NS_SWIFT_UI_ACTOR
 - (void)importCookies:(NSArray<WinkCookie *> *)cookies
            completion:(nullable void (^)(NSInteger imported, NSInteger rejected))completion
     NS_SWIFT_NAME(importCookies(_:completion:));
+
+/// The user chose to visit `host` although its certificate was refused: this
+/// exact certificate (SHA-256, hex) is accepted there until Wink quits. Another
+/// certificate on the same host is refused again. Nothing is written to disk.
+- (void)trustCertificate:(NSString *)fingerprint forHost:(NSString *)host;
+- (BOOL)trustsCertificate:(NSString *)fingerprint forHost:(NSString *)host;
+/// Whether a certificate was accepted by hand for `host` in this session.
+- (BOOL)hasCertificateExceptionForHost:(NSString *)host;
+
+/// Whether `host` told browsers to refuse anything but a properly secured
+/// connection to it (HSTS: a rule the site sent earlier, or one built into
+/// Chromium). A certificate problem on such a site gets no way through.
+/// Answers on the main thread; when it can't tell, the answer is YES.
+/// `reason` says how it knows, for logs and tests.
+- (void)requiresStrictTransportForHost:(NSString *)host
+                            completion:(void (^)(BOOL strict, NSString *reason))completion;
 
 @end
 

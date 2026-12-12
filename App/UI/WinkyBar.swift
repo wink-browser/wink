@@ -20,7 +20,8 @@ struct WinkyBarView: View {
         VStack(spacing: 10) {
             if let exchange = model.latestExchange, !model.answerHidden {
                 answerCard(exchange)
-                    .transition(.opacity.combined(with: .offset(y: 8)))
+                    // (With Reduce Motion on, it only fades in: Motion.)
+                    .transition(Motion.shared.reduced ? .opacity : .opacity.combined(with: .offset(y: 8)))
             }
             bar
         }
@@ -81,6 +82,7 @@ struct WinkyBarView: View {
                 .buttonStyle(.plain)
                 .disabled(!canSend)
                 .help("Ask (↩)")
+                .accessibilityLabel("Ask")
             }
             QuietIconButton(symbol: "xmark", help: "Close (Esc)") { close() }
         }
@@ -128,6 +130,7 @@ struct WinkyBarView: View {
                         HStack(spacing: 6) {
                             Image(systemName: stepsOpen ? "chevron.down" : "chevron.right")
                                 .font(.system(size: 9, weight: .semibold))
+                                .accessibilityHidden(true)
                             Text("\(exchange.steps.count) step\(exchange.steps.count == 1 ? "" : "s")")
                             if let last = exchange.steps.last, !stepsOpen {
                                 Text("· \(last.title)").lineLimit(1).truncationMode(.tail)
@@ -178,7 +181,7 @@ struct WinkyBarView: View {
 
     private func close() {
         state.winkyBarVisible = false
-        state.activeTab?.webView?.focusContent()
+        state.activeTab?.contentView?.focusContent()
     }
 
     private struct HeightKey: PreferenceKey {

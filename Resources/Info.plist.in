@@ -80,6 +80,75 @@
 				<string>public.xhtml</string>
 			</array>
 		</dict>
+		<dict>
+			<key>CFBundleTypeName</key>
+			<string>Web archive</string>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>LSHandlerRank</key>
+			<string>Alternate</string>
+			<key>LSItemContentTypes</key>
+			<array>
+				<string>org.ietf.mhtml</string>
+			</array>
+		</dict>
+	</array>
+	<!-- Handoff: a page from Safari on an iPhone or iPad, or another Mac, carries on here (App/Services/Handoff.swift). -->
+	<key>NSUserActivityTypes</key>
+	<array>
+		<string>NSUserActivityTypeBrowsingWeb</string>
+	</array>
+	<!-- A tab dragged by its row (App/UI/TabDragging.swift): Wink's own kind. -->
+	<key>UTExportedTypeDeclarations</key>
+	<array>
+		<dict>
+			<key>UTTypeIdentifier</key>
+			<string>app.wink.browser.tab</string>
+			<key>UTTypeDescription</key>
+			<string>Wink Tab</string>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.data</string>
+			</array>
+		</dict>
+	</array>
+	<!-- Chromium's mark on a drag a web page started: what is dropped on the tab
+	     list from a page is a link, never a file (App/UI/LinkDrops.swift). -->
+	<key>UTImportedTypeDeclarations</key>
+	<array>
+		<!-- What Save Page As writes (one file with the page's pictures and styles), as Chrome does. -->
+		<dict>
+			<key>UTTypeIdentifier</key>
+			<string>org.ietf.mhtml</string>
+			<key>UTTypeDescription</key>
+			<string>Web Archive</string>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.data</string>
+			</array>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key>
+				<array>
+					<string>mhtml</string>
+					<string>mht</string>
+				</array>
+				<key>public.mime-type</key>
+				<array>
+					<string>multipart/related</string>
+				</array>
+			</dict>
+		</dict>
+		<dict>
+			<key>UTTypeIdentifier</key>
+			<string>org.chromium.chromium-renderer-initiated-drag</string>
+			<key>UTTypeDescription</key>
+			<string>Drag Started by a Web Page</string>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.data</string>
+			</array>
+		</dict>
 	</array>
 	<!-- Updates (Sparkle). The feed is Wink's own; every update must carry an
 	     EdDSA signature by this key, checked before anything is unpacked. -->

@@ -29,6 +29,12 @@ inline CefString ToCef(NSString* s) {
 CefRefPtr<CefValue> ToCefValue(id object);
 id FromCefValue(CefRefPtr<CefValue> value);
 
+// Two-finger swipes between pages (WinkSwipeNavigation.mm).
+void InstallSwipeNavigation();
+bool SwipeNavigationInstalled();
+void PerformSwipeGesture(WinkWebView* view, bool forward, double far, double down, NSString* picture,
+                         void (^done)(NSString*));
+
 // Runtime bookkeeping (main thread).
 void RuntimeBrowserCreated();
 void RuntimeBrowserClosed();
@@ -46,6 +52,9 @@ void ApplyProfilePreferences(CefRefPtr<CefRequestContext> context);
 
 @interface WinkProfile (Internal)
 - (CefRefPtr<CefRequestContext>)cefRequestContext;
+/// Lets the engine show the page of a refused certificate without its
+/// three-second wait (see the implementation). UI thread.
+- (void)wink_forgetLastNetworkCheck;
 @end
 
 #endif  // WINK_ENGINE_INTERNAL_H_

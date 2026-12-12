@@ -1314,6 +1314,22 @@ enum PageScripts {
       };
 
       W.mediaPlaying = () => Array.from(document.querySelectorAll('video,audio')).some(m => !m.paused && !m.muted && m.volume > 0);
+
+      // For the tab sleeper: where the page is scrolled to, and whether a field holds something typed or chosen that
+      // the page didn't put there, which a sleep would lose: "x y edited".
+      W.restState = () => {
+        const changed = f => f.type === 'checkbox' || f.type === 'radio' ? f.checked !== f.defaultChecked
+          : f.tagName === 'SELECT' ? Array.from(f.options).some(o => o.selected !== o.defaultSelected)
+          : !['hidden', 'submit', 'button', 'reset', 'image'].includes(f.type) && f.value !== f.defaultValue;
+        const edited = Array.from(document.querySelectorAll('input, textarea, select')).some(changed);
+        return [Math.round(scrollX), Math.round(scrollY), edited ? 1 : 0].join(' ');
+      };
+      // Back where the page was before it slept, once it has loaded again: unless it was moved from where it was
+      // left (`from`, from the top) meanwhile. Where it is now.
+      W.scrollBack = (x, y, from) => {
+        if (Math.round(scrollY) === from) scrollTo(x, y);
+        return Math.round(scrollY);
+      };
     })();
     """#
 }

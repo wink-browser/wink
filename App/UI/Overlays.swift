@@ -67,7 +67,8 @@ struct StatusBubbleView: View {
     let state: BrowserWindowState
 
     var body: some View {
-        let text = state.activeTab?.statusText ?? ""
+        // (A zoom just made, while the address bar is off screen, goes first.)
+        let text = state.notice ?? state.activeTab?.statusText ?? ""
         HStack {
             Text(text)
                 .font(.system(size: 11))
@@ -286,15 +287,19 @@ struct FindBarView: View {
                 Text("\(tab.findActiveMatch)/\(tab.findMatches)")
                     .font(.system(size: 11).monospacedDigit()).foregroundStyle(.secondary)
             }
+            // (Each with its name: VoiceOver says it, and the pointer shows it.)
             Button { controller.find(state.findQuery, forward: false, next: true) } label: {
                 Image(systemName: "chevron.up")
             }.buttonStyle(.borderless)
+                .help("Previous Match (⇧⌘G)").accessibilityLabel("Previous Match")
             Button { controller.find(state.findQuery, forward: true, next: true) } label: {
                 Image(systemName: "chevron.down")
             }.buttonStyle(.borderless)
+                .help("Next Match (⌘G)").accessibilityLabel("Next Match")
             Button { controller.closeFindBar() } label: { Image(systemName: "xmark") }
                 .buttonStyle(.borderless)
                 .keyboardShortcut(.cancelAction)
+                .help("Done").accessibilityLabel("Close Find")
         }
         .font(.system(size: 11, weight: .semibold))
         .padding(.horizontal, 10).padding(.vertical, 7)
@@ -313,7 +318,7 @@ struct PromptStackView: View {
 
     var body: some View {
         VStack(spacing: 8) {
-            ForEach(state.prompts.prefix(2)) { prompt in
+            ForEach(state.shownPrompts.prefix(2)) { prompt in
                 PromptCard(prompt: prompt)
             }
         }
@@ -325,6 +330,7 @@ struct PromptStackView: View {
 
 struct PromptCard: View {
     let prompt: PromptRequest
+    @FocusState private var focusedField: UUID?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -348,6 +354,15 @@ struct PromptCard: View {
                 }
                 Spacer(minLength: 0)
             }
+            if !prompt.fields.isEmpty {
+                VStack(spacing: 7) {
+                    ForEach(prompt.fields) { field in
+                        PromptFieldRow(field: field, focused: $focusedField) { submit(after: field) }
+                    }
+                }
+                .padding(.leading, 37)
+                .onAppear { focusedField = prompt.fields.first?.id }
+            }
             HStack(spacing: 8) {
                 Spacer()
                 ForEach(Array(prompt.buttons.enumerated()), id: \.offset) { _, button in
@@ -370,31 +385,36 @@ struct PromptCard: View {
         .shadow(color: .black.opacity(0.18), radius: 22, y: 8)
         .padding(.horizontal, 2)
     }
+
+    /// Return in a field moves to the next one; in the last it answers.
+    private func submit(after field: PromptRequest.Field) {
+        guard let index = prompt.fields.firstIndex(where: { $0.id == field.id }) else { return }
+        if index + 1 < prompt.fields.count {
+            focusedField = prompt.fields[index + 1].id
+        } else {
+            prompt.buttons.first { $0.role == .primary }?.action()
+        }
+    }
 }
 
-struct PageFailureView: View {
-    let state: BrowserWindowState
-    let controller: BrowserWindowController
+private struct PromptFieldRow: View {
+    @Bindable var field: PromptRequest.Field
+    var focused: FocusState<UUID?>.Binding
+    let onSubmit: () -> Void
 
     var body: some View {
-        let tab = state.activeTab
-        VStack(spacing: 14) {
-            Image(systemName: tab?.hasCrashed == true ? "exclamationmark.triangle" : "wifi.exclamationmark")
-                .font(.system(size: 34, weight: .light))
-                .foregroundStyle(.secondary)
-            Text(tab?.hasCrashed == true ? "This page stopped working" : "Can’t open this page")
-                .font(.system(size: 17, weight: .semibold))
-            if let failure = tab?.loadFailure, tab?.hasCrashed != true {
-                Text(URLInput.display(failure.url)).font(.system(size: 13)).foregroundStyle(.secondary)
-                Text(failure.description.isEmpty ? "Error \(failure.code)" : failure.description)
-                    .font(.system(size: 11, design: .monospaced)).foregroundStyle(.tertiary)
+        Group {
+            switch field.kind {
+            case .password: SecureField(field.label, text: $field.text).textContentType(.password)
+            case .name: TextField(field.label, text: $field.text).textContentType(.username)
+            case .text: TextField(field.label, text: $field.text)
             }
-            Button("Try Again") { controller.reload() }
-                .controlSize(.large)
-                .keyboardShortcut("r", modifiers: .command)
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(Color(nsColor: .textBackgroundColor))
+        .textFieldStyle(.roundedBorder)
+        .font(.system(size: 13))
+        .focused(focused, equals: field.id)
+        .onSubmit(onSubmit)
+        .accessibilityLabel(field.label)
     }
 }
 

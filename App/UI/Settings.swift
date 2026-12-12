@@ -10,6 +10,7 @@ enum SettingsWindow {
         window.title = "Wink Settings"
         window.titlebarAppearsTransparent = true
         window.isReleasedWhenClosed = false
+        window.isRestorable = false  // (see BrowserWindowController)
         window.contentView = NSHostingView(rootView: SettingsView())
         return window
     }
@@ -79,8 +80,56 @@ struct GeneralSettings: View {
                     }
                 }
             }
+            Section {
+                Picker("Smallest font size", selection: $settings.minimumFontSize) {
+                    Text("Any size").tag(0)
+                    Divider()
+                    ForEach([9, 10, 11, 12, 14, 18, 24], id: \.self) { Text("\($0)").tag($0) }
+                }
+            } footer: {
+                Text("Text smaller than this is shown at this size. Pages already open follow when they load again.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            Section("Downloads") {
+                LabeledContent("Save downloads to") {
+                    HStack(spacing: 6) {
+                        Image(nsImage: NSWorkspace.shared.icon(forFile: downloadFolder.path))
+                            .resizable().frame(width: 16, height: 16)
+                        Text(FileManager.default.displayName(atPath: downloadFolder.path))
+                        Button("Change…") { chooseDownloadFolder() }
+                            .controlSize(.small)
+                    }
+                }
+                Toggle("Ask where to save each download", isOn: $settings.askForEachDownload)
+            }
         }
         .formStyle(.grouped)
+        // (Chromium keeps a download there while it waits to be told its place.)
+        .onChange(of: settings.downloadFolder) { AppDelegate.shared?.applyProfilePreferences() }
+        .onChange(of: settings.minimumFontSize) { AppDelegate.shared?.applyProfilePreferences() }
+    }
+
+    /// Where downloads go now (the Downloads folder, unless another was chosen and is still there).
+    private var downloadFolder: URL {
+        _ = settings.downloadFolder  // (read, so a change redraws)
+        return DownloadManager.folder
+    }
+
+    private func chooseDownloadFolder() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.canCreateDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.prompt = "Choose"
+        panel.message = "Choose the folder Wink saves downloads to."
+        panel.directoryURL = DownloadManager.folder
+        panel.begin { response in
+            guard response == .OK, let folder = panel.url else { return }
+            // (The Downloads folder itself is the one Wink uses when none is chosen.)
+            settings.downloadFolder = folder.standardizedFileURL == DownloadManager.downloadsFolder.standardizedFileURL
+                ? "" : folder.path
+        }
     }
 
     private func makeDefault() {
@@ -93,9 +142,80 @@ struct GeneralSettings: View {
     }
 }
 
+/// Settings › Privacy › Manage Website Data…: the sites that keep cookies or other data on this Mac, as Safari lists
+/// them, and taking a site's away (or every site's) without visiting it. History stays.
+struct WebsiteDataSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @State private var search = ""
+    @State private var selection = Set<String>()
+    @State private var confirmingAll = false
+
+    var body: some View {
+        let data = WebsiteData.shared
+        let query = search.trimmingCharacters(in: .whitespaces).lowercased()
+        let shown = query.isEmpty ? data.sites : data.sites.filter { $0.name.contains(query) }
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Website Data").font(.headline)
+            Text("These sites keep cookies or other data on your Mac, which they can use to recognize you. "
+                 + "Removing it, with their local storage, may sign you out of them. Your history stays.")
+                .font(.callout).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            TextField("Search", text: $search)
+                .textFieldStyle(.roundedBorder)
+            List(selection: $selection) {
+                ForEach(shown) { site in
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(site.name)
+                        Text(site.kindsText).font(.caption).foregroundStyle(.secondary)
+                    }
+                    .tag(site.name)
+                }
+            }
+            .listStyle(.bordered(alternatesRowBackgrounds: true))
+            .overlay {
+                if shown.isEmpty {
+                    if data.isLooking {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Text(query.isEmpty ? "No site keeps anything." : "No site matches.").foregroundStyle(.secondary)
+                    }
+                }
+            }
+            HStack {
+                Button("Remove") {
+                    let going = selection
+                    selection = []
+                    Task { await data.remove(going) }
+                }
+                .disabled(selection.isEmpty)
+                Button("Remove All…") { confirmingAll = true }
+                    .disabled(data.sites.isEmpty)
+                if data.isLooking && !shown.isEmpty {
+                    ProgressView().controlSize(.small).padding(.leading, 4)
+                }
+                Spacer()
+                Button("Done") { dismiss() }
+                    .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(16)
+        .frame(width: 520, height: 440)
+        .task { await data.look() }
+        .confirmationDialog("Remove every site's data?", isPresented: $confirmingAll) {
+            Button("Remove All", role: .destructive) {
+                selection = []
+                Task { await data.removeAll() }
+            }
+        } message: {
+            Text("Every cookie goes, with what the sites listed keep. You'll be signed out of them. Your history stays.")
+        }
+    }
+}
+
 struct PrivacySettings: View {
     @Bindable var settings = WinkSettings.shared
     @State private var newSite = ""
+    @State private var showingWebsiteData = false
 
     var body: some View {
         Form {
@@ -127,7 +247,10 @@ struct PrivacySettings: View {
                     Text("3 months").tag(90); Text("1 year").tag(365); Text("Forever").tag(0)
                 }
                 Button("Clear Browsing Data…") { PrivacyActions.clearBrowsingData() }
+                Button("Manage Website Data…") { showingWebsiteData = true }
+                    .help("The sites that keep cookies or other data on your Mac, and taking it away site by site.")
             }
+            .sheet(isPresented: $showingWebsiteData) { WebsiteDataSheet() }
             Section("Protections turned off") {
                 if settings.shieldsDownSites.isEmpty {
                     Text("None").foregroundStyle(.secondary)
@@ -140,6 +263,24 @@ struct PrivacySettings: View {
                             .buttonStyle(.borderless)
                     }
                 }
+            }
+            Section {
+                if settings.popupSites.isEmpty {
+                    Text("None").foregroundStyle(.secondary)
+                }
+                ForEach(settings.popupSites, id: \.self) { site in
+                    HStack {
+                        Text(site)
+                        Spacer()
+                        Button("Remove") { PopupBlocking.setAllowed(false, for: site, isPrivate: false) }
+                            .buttonStyle(.borderless)
+                    }
+                }
+            } header: {
+                Text("Pop-ups allowed")
+            } footer: {
+                Text("Wink holds back windows a page opens by itself and says so in the address bar. These sites may open them.")
+                    .font(.caption).foregroundStyle(.secondary)
             }
         }
         .formStyle(.grouped)
@@ -261,7 +402,8 @@ struct PerformanceSettings: View {
                 Text("5 minutes").tag(5); Text("15 minutes").tag(15); Text("30 minutes").tag(30)
                 Text("1 hour").tag(60); Text("4 hours").tag(240); Text("Never").tag(0)
             }
-            Text("Sleeping tabs use no memory or CPU. They keep their place and reload when you select them.")
+            Text("Sleeping tabs use no memory or CPU. They keep their place and reload when you select them. "
+                 + "When your Mac runs short of memory or is in Low Power Mode, they go to sleep sooner.")
                 .font(.caption).foregroundStyle(.secondary)
         }
         .formStyle(.grouped)

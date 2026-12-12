@@ -23,6 +23,8 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, copy) NSDictionary<NSString *, NSString *> *switches;
 /// Chromium preferences applied to every profile when it is initialized.
 @property (nonatomic, copy) NSDictionary<NSString *, id> *profilePreferences;
+/// Chromium preferences of the whole browser ("local state"), applied at start.
+@property (nonatomic, copy) NSDictionary<NSString *, id> *browserPreferences;
 /// Name of the Keychain item used to encrypt cookies/passwords at rest.
 @property (nonatomic, copy) NSString *keychainServiceName;
 @property (nonatomic, copy) NSString *keychainAccountName;

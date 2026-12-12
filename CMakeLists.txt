@@ -158,7 +158,9 @@ target_include_directories(WinkEngine
 if(WINK_DEV_MOCK_KEYCHAIN)
   target_compile_definitions(WinkEngine PRIVATE WINK_DEV_MOCK_KEYCHAIN=1)
 endif()
-target_link_libraries(WinkEngine PUBLIC libcef_dll_wrapper ${WINK_FRAMEWORKS})
+# NaturalLanguage tells which language a misspelled word is in (WinkWebView.mm);
+# the app alone needs it, not the helper processes.
+target_link_libraries(WinkEngine PUBLIC libcef_dll_wrapper ${WINK_FRAMEWORKS} "-framework NaturalLanguage")
 
 # ---------------------------------------------------------------------------
 # Wink Helper — Chromium child process (renderer, GPU, utility, ...).
@@ -183,7 +185,10 @@ file(GLOB_RECURSE WINK_APP_SOURCES CONFIGURE_DEPENDS
   "${CMAKE_CURRENT_SOURCE_DIR}/App/*.swift")
 add_executable(Wink ${WINK_APP_SOURCES})
 target_link_libraries(Wink PRIVATE WinkEngine c++ sqlite3)
+# The Mac's translation popover (App/UI/PageWords.swift) came with macOS 14.4;
+# on an earlier Mac Wink starts without it and offers no "Translate".
 target_link_options(Wink PRIVATE "LINKER:-ObjC" "$<$<CONFIG:Release>:LINKER:-dead_strip>"
+  "LINKER:-weak_framework,Translation" "LINKER:-weak_framework,_Translation_SwiftUI"
   "SHELL:-F ${SPARKLE_ROOT}" "SHELL:-framework Sparkle" "LINKER:-rpath,@executable_path/../Frameworks")
 target_compile_options(Wink PRIVATE "$<$<COMPILE_LANGUAGE:Swift>:SHELL:-F ${SPARKLE_ROOT}>")
 set_target_properties(Wink PROPERTIES

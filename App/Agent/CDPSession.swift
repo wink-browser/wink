@@ -28,6 +28,8 @@ final class CDPSession {
     private var isolatedContextID: Int?
     /// Isolated world that already has PageScripts.library installed.
     private var libraryContextID: Int?
+    /// Wink's other worlds of the page (Hide Distracting Items'), by name.
+    private var worldContextIDs: [String: Int] = [:]
     private var eventListeners: [String: [UUID: ([String: Any]) -> Void]] = [:]
 
     init(tab: Tab) {
@@ -42,6 +44,7 @@ final class CDPSession {
         waiting.values.forEach { $0.resume(throwing: CDPError(message: "The tab was closed or put to sleep.")) }
         isolatedContextID = nil
         libraryContextID = nil
+        worldContextIDs = [:]
         boundView = nil
         tab?.instruments.cdpReset()
     }
@@ -63,6 +66,7 @@ final class CDPSession {
     func invalidateIsolatedWorld() {
         isolatedContextID = nil
         libraryContextID = nil
+        worldContextIDs = [:]
     }
 
     // MARK: - Commands
@@ -103,6 +107,7 @@ final class CDPSession {
         boundView = view
         isolatedContextID = nil
         libraryContextID = nil
+        worldContextIDs = [:]
         view.devToolsResultHandler = { [weak self] id, success, data in
             self?.handleResult(id: id, success: success, data: data)
         }
@@ -165,6 +170,42 @@ final class CDPSession {
             if needsLibrary { libraryContextID = contextID }  // the library ran; the expression threw
             throw error
         }
+    }
+
+    /// Evaluates `expression` in Wink's isolated world, without the agent
+    /// library: Wink's own look at a page (Reader), which the page's scripts
+    /// can't see or change. The caller checks the tab is still on the page it asked about.
+    func evaluateIsolated(_ expression: String, timeout: TimeInterval = 10) async throws -> Any? {
+        do {
+            return try await evaluate(expression, contextID: try await isolatedContext(), awaitPromise: false, timeout: timeout)
+        } catch let error as CDPError where error.isLostContext {
+            isolatedContextID = nil
+            libraryContextID = nil
+            return try await evaluate(expression, contextID: try await isolatedContext(), awaitPromise: false, timeout: timeout)
+        }
+    }
+
+    /// Evaluates in a world of the page that is Wink's own and not the agents' (Hide Distracting Items'): a world a
+    /// DevTools new-document script runs in is given the run of every site by the engine, and only Wink's own
+    /// fixed scripts ever run in it.
+    func evaluate(_ expression: String, inWorld world: String, timeout: TimeInterval = 10) async throws -> Any? {
+        do {
+            return try await evaluate(expression, contextID: try await context(ofWorld: world), awaitPromise: false, timeout: timeout)
+        } catch let error as CDPError where error.isLostContext {
+            worldContextIDs[world] = nil
+            return try await evaluate(expression, contextID: try await context(ofWorld: world), awaitPromise: false, timeout: timeout)
+        }
+    }
+
+    private func context(ofWorld world: String) async throws -> Int {
+        if let known = worldContextIDs[world] { return known }
+        let tree = try await send("Page.getFrameTree")
+        guard let frameTree = tree["frameTree"] as? [String: Any], let frame = frameTree["frame"] as? [String: Any],
+              let frameID = frame["id"] as? String else { throw CDPError(message: "Page has no main frame yet.") }
+        let made = try await send("Page.createIsolatedWorld", ["frameId": frameID, "worldName": world, "grantUniveralAccess": false])
+        guard let contextID = made["executionContextId"] as? Int else { throw CDPError(message: "Could not make the page's world.") }
+        worldContextIDs[world] = contextID
+        return contextID
     }
 
     private func evaluate(_ expression: String, contextID: Int, awaitPromise: Bool, timeout: TimeInterval = 30) async throws -> Any? {

@@ -475,10 +475,13 @@ enum BrowserTools {
     }
 
     private static func ensureLive(_ tab: Tab) async throws {
-        if tab.webView == nil, let window = AppDelegate.shared?.window(containing: tab) {
+        let waking = tab.webView == nil || tab.isAsleep
+        if waking, let window = AppDelegate.shared?.window(containing: tab) {
             window.root.content.attach(tab, visible: tab.id == window.state.activeTabID)
         }
         try await poll(timeout: 15) { tab.webView?.hasBrowser == true }
+        // (A tab woken loads its page again: a moment for that to start.)
+        if waking { try? await poll(timeout: 3) { tab.isLoading } }
         if tab.isLoading { _ = await waitForLoad(tab, timeout: 20) }
     }
 
@@ -548,14 +551,16 @@ enum BrowserTools {
 
     private static func changes(_ tab: Tab, _ settled: Settled, near target: Target?, limit: Int) async -> String {
         if settled == .dialog, let dialog = tab.instruments.dialog {
-            let kind = dialog.type == "beforeunload" ? "“Leave page?” dialog" : "JavaScript \(dialog.type)"
+            let kind = dialog.type == "beforeunload" ? "“Leave page?” dialog"
+                : dialog.type == "beforereload" ? "“Reload page?” dialog" : "JavaScript \(dialog.type)"
             return "\n\(kind) is open: “\(dialog.message.prefix(300))”. The page waits until you answer with handle_dialog (accept true or false)."
         }
         if settled == .navigated {
             if let failure = tab.loadFailure {
                 return "\nNavigation failed: \(failure.description.isEmpty ? "error \(failure.code)" : failure.description)"
+                    + formNote(failure)
             }
-            return "\nNavigated to: \(tab.displayTitle) — \(tab.url)"
+            return "\nNavigated to: \(tab.displayTitle) — \(tab.url)" + waitingNote(tab)
         }
         let cx = target.map { Double($0.point.x) } ?? -1
         let cy = target.map { Double($0.point.y) } ?? -1
@@ -663,6 +668,7 @@ enum BrowserTools {
         if tab.sharedWithAgents { flags.append("shared") }
         if AppDelegate.shared?.activeWindow?.state.activeTabID == tab.id { flags.append("visible to user") }
         if tab.isLoading { flags.append("loading") }
+        if tab.hasWaitingCard { flags.append("waiting for the user's answer") }
         let suffix = flags.isEmpty ? "" : " (\(flags.joined(separator: ", ")))"
         return "tab_id: \(AgentHub.shortID(tab)) — \(tab.displayTitle) — \(tab.url)\(suffix)"
     }
@@ -670,8 +676,26 @@ enum BrowserTools {
     private static func pageStatus(_ tab: Tab) -> String {
         if let failure = tab.loadFailure {
             return "Load failed: \(failure.description.isEmpty ? "error \(failure.code)" : failure.description) (\(failure.url))"
+                + formNote(failure) + waitingNote(tab)
         }
-        return "Title: \(tab.displayTitle)\nURL: \(tab.url)"
+        return "Title: \(tab.displayTitle)\nURL: \(tab.url)" + waitingNote(tab)
+    }
+
+    /// A page that came from a form is only had again by sending the form again, which can repeat what it did:
+    /// the user is asked first.
+    private static func formNote(_ failure: LoadFailure) -> String {
+        guard FailureText.describe(failure).sendsForm else { return "" }
+        return "\nThis page came from a form: loading it again sends the form again, and Wink asks the user before it does."
+    }
+
+    /// A card on the tab that only the user can answer (a sign-in, a site asking to use something, an app to
+    /// open): a line saying so, with its title, or nothing. It waits for them to come to the tab, and the page
+    /// waits with it.
+    private static func waitingNote(_ tab: Tab) -> String {
+        guard tab.hasWaitingCard, let window = AppDelegate.shared?.window(containing: tab),
+              let card = window.state.prompts.first(where: { $0.tabID == tab.id && !$0.isAgent }) else { return "" }
+        return "\nWaiting for the user: Wink shows “\(card.title)” on this tab, which only they can answer. "
+            + "Ask them to go to the tab and answer it."
     }
 
     // MARK: - Tabs
@@ -1359,7 +1383,9 @@ enum BrowserTools {
                     let now = (try? await js(tab, "__wink.checkedOf(\(jsString(item.ref)))")) as? Bool ?? want
                     lines.append(now == want ? "\(want ? "checked" : "unchecked") \(target.label)" : "✗ \(target.label) stayed \(now ? "checked" : "unchecked")")
                     if let locator = item.locator { recorder.record(.init(kind: want ? .check : .uncheck, locator: locator, value: ""), session: session) }
-                case "combobox", "listbox" where !target.editable:
+                // (A <select> is a combobox or a listbox. A combobox that takes text, the kind that
+                // suggests as it is typed into, is typed into like any field: below.)
+                case "combobox" where !target.editable, "listbox" where !target.editable:
                     let chosen = try await js(tab, "__wink.selectOption(\(jsString(item.ref)), \(jsString(item.value)))") as? String ?? item.value
                     lines.append("\(target.label) “\(chosen)”")
                     if let locator = item.locator { recorder.record(.init(kind: .select, locator: locator, value: chosen), session: session) }
@@ -1695,11 +1721,9 @@ enum BrowserTools {
         }
     }
 
-    /// Where agents' PDFs and recordings go: the user's Downloads (tests can redirect it).
+    /// Where agents' PDFs and recordings go: the user's download folder (tests can redirect it).
     private static func outputFile(_ base: String, ext: String) -> URL {
-        let env = ProcessInfo.processInfo.environment["WINK_DEBUG_DOWNLOADS"]
-        let folder = env.map { URL(fileURLWithPath: $0, isDirectory: true) }
-            ?? FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask)[0]
+        let folder = DownloadManager.folder
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         let clean = base.components(separatedBy: CharacterSet(charactersIn: "/\\:?*\"<>|\n\r")).joined(separator: " ")
             .trimmingCharacters(in: .whitespaces).prefix(80)

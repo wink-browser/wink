@@ -217,22 +217,6 @@ bool ContentBlocker::ShouldUpgradeToHttps(std::string_view host) const {
   return !IsInsecureHostAllowed(host);
 }
 
-void ContentBlocker::NoteUpgraded(std::string_view host) {
-  std::lock_guard<std::mutex> lock(mutex_);
-  upgraded_.emplace(host);
-}
-
-bool ContentBlocker::WasUpgraded(std::string_view host) const {
-  std::lock_guard<std::mutex> lock(mutex_);
-  return upgraded_.find(host) != upgraded_.end();
-}
-
-void ContentBlocker::ClearUpgraded(std::string_view host) {
-  std::lock_guard<std::mutex> lock(mutex_);
-  auto it = upgraded_.find(host);
-  if (it != upgraded_.end()) upgraded_.erase(it);
-}
-
 void ContentBlocker::AllowInsecureHost(std::string_view host) {
   std::lock_guard<std::mutex> lock(mutex_);
   insecure_allowed_.emplace(host);
@@ -253,6 +237,75 @@ void ContentBlocker::SetAllowlistedSites(const std::vector<std::string>& sites) 
 bool ContentBlocker::IsSiteAllowlisted(std::string_view first_party_site) const {
   std::lock_guard<std::mutex> lock(mutex_);
   return !allowlist_.empty() && allowlist_.find(first_party_site) != allowlist_.end();
+}
+
+namespace {
+
+// Click identifiers: one person's click, written into the link so the site
+// (and the ad network behind it) can tell who came. Firefox's list
+// (privacy.query_stripping.strip_list) and the best-known others.
+constexpr std::string_view kTrackingParameters[] = {
+    "fbclid",      "gclid",      "dclid",       "gbraid",        "wbraid",   "gclsrc",
+    "msclkid",     "yclid",      "ysclid",      "twclid",        "ttclid",   "li_fat_id",
+    "igshid",      "mc_eid",     "epik",        "_hsenc",        "_hsmi",    "__hssc",
+    "__hstc",      "__hsfp",     "hsctatracking", "oly_anon_id", "oly_enc_id", "vero_id",
+    "vero_conv",   "wickedid",   "rb_clickid",  "s_cid",         "ml_subscriber",
+    "ml_subscriber_hash",        "_openstat",   "__s",           "oft_c",    "oft_ck",
+    "oft_d",       "oft_id",     "oft_ids",     "oft_k",         "oft_lk",   "oft_sk",
+};
+
+bool IsTrackingParameter(std::string_view name) {
+  for (std::string_view known : kTrackingParameters) {
+    if (known.size() != name.size()) continue;
+    bool same = true;
+    for (size_t i = 0; i < name.size() && same; ++i) {
+      char c = name[i];
+      if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+      same = c == known[i];
+    }
+    if (same) return true;
+  }
+  return false;
+}
+
+}  // namespace
+
+std::string ContentBlocker::WithoutTrackingParameters(std::string_view url) {
+  const std::string_view scheme = SchemeOf(url);
+  if (scheme != "https" && scheme != "http") return std::string(url);
+  const size_t hash = url.find('#');
+  const size_t question = url.find('?');
+  // No query, or a "?" that is part of the fragment.
+  if (question == std::string_view::npos || (hash != std::string_view::npos && hash < question)) {
+    return std::string(url);
+  }
+  const size_t end = hash == std::string_view::npos ? url.size() : hash;
+  std::string_view query = url.substr(question + 1, end - question - 1);
+  std::string kept;
+  bool removed = false;
+  while (true) {
+    const size_t amp = query.find('&');
+    const std::string_view part = query.substr(0, amp);
+    const std::string_view name = part.substr(0, part.find('='));
+    if (!part.empty() && IsTrackingParameter(name)) {
+      removed = true;
+    } else if (!part.empty()) {
+      if (!kept.empty()) kept += '&';
+      kept.append(part);
+    }
+    if (amp == std::string_view::npos) break;
+    query.remove_prefix(amp + 1);
+  }
+  if (!removed) return std::string(url);
+  std::string clean(url.substr(0, question));
+  if (!kept.empty()) clean.append("?").append(kept);
+  clean.append(url.substr(end));
+  return clean;
+}
+
+bool ContentBlocker::ShouldStripTrackingParameters(std::string_view host) const {
+  if (!blocking_enabled.load(std::memory_order_relaxed) || host.empty()) return false;
+  return !IsSiteAllowlisted(RegistrableDomain(host));
 }
 
 }  // namespace wink

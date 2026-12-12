@@ -188,6 +188,15 @@ tool("click", ref=ref(found, "Dark theme"))
 _, text = tool("storage")
 check("storage", 'theme = "dark"' in text and "seen" in text, text)
 
+# A field that suggests as it is typed into (a combobox that takes text, like most search and
+# address fields) is typed into; a <select> is picked from.
+tool("tab_open", url=BASE + "search.html")
+_, snap = tool("snapshot")
+error, text = tool("fill_form", fields=[{"ref": ref(snap, "City"), "value": "Lisbon"}, {"ref": ref(snap, "Room"), "value": "Suite"}])
+check("fill_form types into a field that suggests as you type", not error and "Lisbon" in text and "Suite" in text, text)
+_, snap = tool("snapshot")
+check("and the page has both", "City: Lisbon · Room: Suite" in snap, snap)
+
 bridge.stdin.close()
 bridge.wait(timeout=30)
 server.shutdown()

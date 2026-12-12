@@ -105,12 +105,27 @@ final class WinkSettings: @unchecked Sendable {
     var globalPrivacyControl: Bool { didSet { save(globalPrivacyControl, "globalPrivacyControl") } }
     var blockThirdPartyCookies: Bool { didSet { save(blockThirdPartyCookies, "blockThirdPartyCookies") } }
     var searchSuggestions: Bool { didSet { save(searchSuggestions, "searchSuggestions") } }
+    /// Edit › Spelling and Grammar › Check Spelling While Typing.
+    var checkSpellingWhileTyping: Bool { didSet { save(checkSpellingWhileTyping, "checkSpellingWhileTyping") } }
     var shieldsDownSites: [String] { didSet { save(shieldsDownSites, "shieldsDownSites") } }
+    /// Sites that may open windows by themselves (see PopupBlocking).
+    var popupSites: [String] { didSet { save(popupSites, "popupSites") } }
+    /// The same, said in a private window: kept until Wink quits, never written down.
+    var privatePopupSites: Set<String> = []
     var historyRetentionDays: Int { didSet { save(historyRetentionDays, "historyRetentionDays") } }
+    /// The folder downloads go to; empty for the Downloads folder (DownloadManager.folder).
+    var downloadFolder: String { didSet { save(downloadFolder, "downloadFolder") } }
+    /// Ask where to save each download, in a save panel (DownloadAsking).
+    var askForEachDownload: Bool { didSet { save(askForEachDownload, "askForEachDownload") } }
+    /// The smallest font size a page's text is shown at, in CSS pixels (0: any size), as Safari's and Chrome's
+    /// settings have it.
+    var minimumFontSize: Int { didSet { save(minimumFontSize, "minimumFontSize") } }
 
     // Performance
     /// Minutes of inactivity before a background tab is put to sleep (0 = never).
     var tabSleepMinutes: Int { didSet { save(tabSleepMinutes, "tabSleepMinutes") } }
+    /// Reader's own zoom, in percent: the same for every article (ReaderZoom).
+    var readerZoom: Int { didSet { save(readerZoom, "readerZoom") } }
 
     // Agents
     var agentEngine: AgentEngineKind { didSet { save(agentEngine.rawValue, "agentEngine") } }
@@ -157,10 +172,16 @@ final class WinkSettings: @unchecked Sendable {
         globalPrivacyControl = d.object(forKey: "globalPrivacyControl") as? Bool ?? true
         blockThirdPartyCookies = d.object(forKey: "blockThirdPartyCookies") as? Bool ?? true
         searchSuggestions = d.object(forKey: "searchSuggestions") as? Bool ?? false
+        checkSpellingWhileTyping = d.object(forKey: "checkSpellingWhileTyping") as? Bool ?? true
         shieldsDownSites = d.stringArray(forKey: "shieldsDownSites") ?? []
+        popupSites = d.stringArray(forKey: "popupSites") ?? []
         historyRetentionDays = d.object(forKey: "historyRetentionDays") as? Int ?? 90
+        downloadFolder = d.string(forKey: "downloadFolder") ?? ""
+        askForEachDownload = d.object(forKey: "askForEachDownload") as? Bool ?? false
+        minimumFontSize = d.object(forKey: "minimumFontSize") as? Int ?? 0
 
         tabSleepMinutes = d.object(forKey: "tabSleepMinutes") as? Int ?? 30
+        readerZoom = (d.object(forKey: "readerZoom") as? Int).flatMap { ReaderZoom.steps.contains($0) ? $0 : nil } ?? 100
 
         agentEngine = AgentEngineKind(rawValue: d.string(forKey: "agentEngine") ?? "") ?? .claudeCode
         claudeModel = d.string(forKey: "claudeModel") ?? "claude-opus-5-5"

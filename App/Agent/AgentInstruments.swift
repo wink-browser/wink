@@ -117,7 +117,8 @@ final class AgentInstruments {
     private func requestWillBeSent(_ params: [String: Any]) {
         guard let id = params["requestId"] as? String, let request = params["request"] as? [String: Any] else { return }
         let headers = (request["headers"] as? [String: Any] ?? [:]).mapValues { "\($0)" }
-        let record = Request(id: id, method: request["method"] as? String ?? "GET", url: request["url"] as? String ?? "",
+        let record = Request(id: id, method: request["method"] as? String ?? "GET",
+                             url: URLInput.withoutCredentials(request["url"] as? String ?? ""),
                              type: (params["type"] as? String ?? "other").lowercased(), requestHeaders: headers,
                              postData: request["postData"] as? String, started: Date())
         if let i = requestIndex[id] {

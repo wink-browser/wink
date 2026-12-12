@@ -19,6 +19,7 @@ enum ImportWindow {
                 created.title = "Import"
                 created.titlebarAppearsTransparent = true
                 created.isReleasedWhenClosed = false
+                created.isRestorable = false  // (see BrowserWindowController)
                 if DebugDriver.isHeadless {  // a hidden test instance never shows windows
                     created.alphaValue = 0
                     created.ignoresMouseEvents = true
@@ -116,8 +117,17 @@ struct ImportView: View {
                 Text("There's no Chrome, Arc, Brave, Edge or Vivaldi on this Mac to import from.")
                     .font(.system(size: 13))
                     .foregroundStyle(.secondary)
+                Text(Self.fromFile)
+                    .font(.system(size: 13))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.top, 10)
                 Spacer()
-                HStack { Spacer(); Button("Close", action: close).keyboardShortcut(.defaultAction) }
+                HStack {
+                    Spacer()
+                    Button("Close", action: close).keyboardShortcut(.cancelAction)
+                    primary("Choose File…", action: chooseFile)
+                }
             } else if model.phase == .done {
                 results
                 Spacer()
@@ -221,6 +231,11 @@ struct ImportView: View {
                 Text(step).font(.system(size: 13)).foregroundStyle(.secondary).lineLimit(2)
                 Spacer()
             } else {
+                // (From Safari or Firefox, whose files Wink can't read: the bookmarks they export.)
+                Button("Bookmarks from a File…", action: chooseFile)
+                    .buttonStyle(.plain)
+                    .foregroundStyle(.secondary)
+                    .help(Self.fromFile)
                 Spacer()
                 Button("Cancel", action: close)
                     .buttonStyle(.plain)
@@ -252,6 +267,16 @@ struct ImportView: View {
                 Text("There was nothing new to bring over.").font(.system(size: 13)).foregroundStyle(.secondary)
             }
         }
+    }
+
+    static let fromFile = "From Safari or Firefox, bring your bookmarks as a file: export them there (in Safari, File › Export "
+        + "Browsing Data to File…; in Firefox, Bookmarks › Manage Bookmarks › Import and Backup › Export Bookmarks to HTML…), "
+        + "then choose that file."
+
+    /// File › Import Bookmarks from File…, this window put away.
+    private func chooseFile() {
+        close()
+        BookmarksFile.chooseAndImport()
     }
 
     private func result(_ title: String, _ detail: String?) -> some View {

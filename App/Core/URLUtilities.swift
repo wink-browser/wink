@@ -22,28 +22,41 @@ enum Site {
 }
 
 enum URLInput {
+    /// What typed text means: the address, and whether its "https" is Wink's.
+    struct Resolved: Equatable {
+        let url: String
+        /// True for a bare name ("example.com"), which Wink takes to be an
+        /// https site. A tab then tries HTTPS first and falls back to plain
+        /// http only where the site has none (Tab.load).
+        var schemeAssumed = false
+    }
+
     /// Turns omnibox text into a URL: explicit URLs, bare hostnames, local
     /// addresses, or a search on the user's search engine.
     static func resolve(_ raw: String, searchEngine: SearchEngine) -> String {
+        resolution(raw, searchEngine: searchEngine).url
+    }
+
+    static func resolution(_ raw: String, searchEngine: SearchEngine) -> Resolved {
         let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else { return "" }
+        guard !text.isEmpty else { return Resolved(url: "") }
 
         let lower = text.lowercased()
         let explicitSchemes = ["http://", "https://", "file://", "about:", "view-source:", "data:", "chrome://", "blob:"]
-        if explicitSchemes.contains(where: { lower.hasPrefix($0) }) { return text }
+        if explicitSchemes.contains(where: { lower.hasPrefix($0) }) { return Resolved(url: text) }
 
-        if text.contains(" ") { return searchEngine.searchURL(for: text) }
+        if text.contains(" ") { return Resolved(url: searchEngine.searchURL(for: text)) }
 
         if lower.hasPrefix("localhost") || lower.hasPrefix("127.0.0.1") || lower.hasPrefix("[::1]") ||
             lower.hasPrefix("0.0.0.0") {
-            return "http://" + text
+            return Resolved(url: "http://" + text)
         }
         // host:port (e.g. "myapp.test:3000", "192.168.1.10:8080") — keep http for local dev.
         if let colon = text.firstIndex(of: ":"), Int(text[text.index(after: colon)...].prefix { $0.isNumber }) != nil {
-            return "http://" + text
+            return Resolved(url: "http://" + text)
         }
-        if looksLikeHost(text) { return "https://" + text }
-        return searchEngine.searchURL(for: text)
+        if looksLikeHost(text) { return Resolved(url: "https://" + text, schemeAssumed: true) }
+        return Resolved(url: searchEngine.searchURL(for: text))
     }
 
     static func looksLikeHost(_ text: String) -> Bool {
@@ -59,6 +72,30 @@ enum URLInput {
     static func isIPv4(_ text: String) -> Bool {
         let parts = text.split(separator: ":").first?.split(separator: ".") ?? []
         return parts.count == 4 && parts.allSatisfy { UInt8($0) != nil }
+    }
+
+    /// The address without a name and password written into it
+    /// ("https://name:secret@site/page" becomes "https://site/page"). The
+    /// engine keeps them for its own page (the sign-in, Back); nothing Wink
+    /// keeps, shows or hands on has them, as in Chrome.
+    static func withoutCredentials(_ address: String) -> String {
+        guard let schemeEnd = address.range(of: "://"),
+              ["http", "https", "ws", "wss", "ftp"].contains(address[..<schemeEnd.lowerBound].lowercased()) else { return address }
+        let rest = address[schemeEnd.upperBound...]
+        let authorityEnd = rest.firstIndex(where: { "/?#\\".contains($0) }) ?? rest.endIndex
+        guard let at = rest[..<authorityEnd].lastIndex(of: "@") else { return address }
+        return String(address[..<schemeEnd.upperBound]) + rest[rest.index(after: at)...]
+    }
+
+    /// `text` with the name and password written into `address` taken out
+    /// wherever the address's start appears with them: a saved page names its
+    /// own address, and that of each part of it, as the engine has them.
+    static func withoutCredentials(_ text: String, writtenIn address: String) -> String {
+        guard let schemeEnd = address.range(of: "://") else { return text }
+        let rest = address[schemeEnd.upperBound...]
+        let start = String(address[..<(rest.firstIndex(where: { "/?#\\".contains($0) }) ?? rest.endIndex)])
+        let bare = withoutCredentials(start)
+        return bare == start ? text : text.replacingOccurrences(of: start, with: bare)
     }
 
     /// Compact, human-friendly display ("github.com/anthropics").

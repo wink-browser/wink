@@ -3,13 +3,15 @@ import WinkEngine
 
 /// One row in the command bar.
 struct CommandSuggestion {
-    enum Kind { case url, search, history, bookmark, tab, ask }
+    enum Kind { case url, search, history, bookmark, readingList, tab, ask }
     let kind: Kind
     let title: String
     let subtitle: String
     let value: String
     let hint: String
     var tab: Tab?
+    /// The address is what was typed with "https://" put in front by Wink (URLInput.Resolved).
+    var schemeAssumed = false
 }
 
 /// Spotlight-style command bar: address, search, open tabs, bookmarks,
@@ -75,7 +77,7 @@ final class CommandBarController: NSObject, NSTextFieldDelegate, NSWindowDelegat
         // Only refocus the page if Wink is still the active app.
         if NSApp.isActive, let target, target.window?.isVisible == true {
             target.window?.makeKeyAndOrderFront(nil)
-            target.state.activeTab?.webView?.focusContent()
+            target.state.activeTab?.contentView?.focusContent()
         }
     }
 
@@ -271,6 +273,7 @@ final class SuggestionRowView: NSView {
         case .search: symbol = "magnifyingglass"
         case .history: symbol = "clock"
         case .bookmark: symbol = "bookmark"
+        case .readingList: symbol = "eyeglasses"
         case .tab: symbol = "square.on.square"
         case .ask: symbol = "sparkle"
         }
@@ -278,7 +281,7 @@ final class SuggestionRowView: NSView {
             icon.image = eye
         } else if suggestion.kind == .tab, let favicon = suggestion.tab?.favicon {
             icon.image = favicon
-        } else if [.history, .bookmark, .url].contains(suggestion.kind),
+        } else if [.history, .bookmark, .readingList, .url].contains(suggestion.kind),
                   let favicon = FaviconCache.shared.image(for: Site.host(of: suggestion.value)) {
             icon.image = favicon
         } else {
