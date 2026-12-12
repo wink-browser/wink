@@ -77,7 +77,7 @@ Sparkle verifies every update with the EdDSA public key in `Resources/Info.plist
 third_party/sparkle/bin/generate_keys --account wink-browser -x ~/Desktop/wink-update-key   # then store it and delete the file
 ```
 
-If the key is lost, installed copies can't verify new updates and must download the next release by hand.
+The key was replaced in 0.9.0, after the first one was lost with an old Mac. Sparkle lets a Developer ID–signed app take an update signed with a new key, as long as the app and its disk image are signed by the same team (its "key rotation"); an app or disk image from another team as well as a new key would be refused, so never change both at once. Keep a copy of the key somewhere safe, apart from this Mac.
 
 ## Updating the engine
 

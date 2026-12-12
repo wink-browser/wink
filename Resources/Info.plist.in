@@ -155,7 +155,7 @@
 	<key>SUFeedURL</key>
 	<string>https://wink.minnebo.ai/api/appcast</string>
 	<key>SUPublicEDKey</key>
-	<string>ZkQyhVFdcBBzNxbN3pHUKSHMfDkiZYxDCZLEHUBUoAw=</string>
+	<string>OXHb4r2uxfwWv7noZd6fFk6m1NMnBS5/TUaGdXnyl/U=</string>
 	<key>SUVerifyUpdateBeforeExtraction</key>
 	<true/>
 	<key>SUEnableAutomaticChecks</key>
