@@ -2,7 +2,7 @@ import SwiftUI
 
 /// A tab as VoiceOver has it, in the sidebar and in the tab strip, as in Safari: one button named by
 /// its title, which selects the tab, with what the tab is up to said after the name ("Playing sound"),
-/// and closing and muting it among its actions. (Its parts are pictures, and its close button shows
+/// and closing and muting it (or pausing it, while it's read aloud) among its actions. (Its parts are pictures, and its close button shows
 /// only under the pointer: on their own, VoiceOver would read a picture's name and find no way to close it.)
 struct TabAccessibility: ViewModifier {
     let tab: Tab
@@ -18,6 +18,9 @@ struct TabAccessibility: ViewModifier {
             .accessibilityAction { controller.select(tab) }
             .accessibilityAction(named: "Close Tab") { controller.closeTab(tab) }
             .accessibilityActions {
+                if Listening.shared.isReading(tab) {
+                    Button(Listening.shared.phase == .paused ? "Resume Listening" : "Pause Listening") { Listening.shared.togglePause() }
+                }
                 if tab.isPlayingAudio || tab.isAudioMuted {
                     Button(tab.isAudioMuted ? "Unmute Tab" : "Mute Tab") { tab.isAudioMuted.toggle() }
                 }
@@ -36,6 +39,9 @@ struct TabAccessibility: ViewModifier {
         if tab.sharedWithAgents { states.append("Shared with agents") }
         if tab.isCapturingMedia { states.append("Using the camera or microphone") }
         if tab.hasWaitingDialog || tab.hasWaitingCard { states.append("Waiting for an answer") }
+        if Listening.shared.isReading(tab) {
+            states.append(Listening.shared.phase == .paused ? "Reading aloud, paused" : "Reading aloud")
+        }
         if tab.isAudioMuted {
             states.append("Muted")
         } else if tab.isPlayingAudio {

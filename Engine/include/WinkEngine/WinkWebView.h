@@ -55,6 +55,8 @@ typedef NS_ENUM(NSInteger, WinkContextAction) {
   WinkContextActionCopyLinkWithHighlight,
   /// The link (`linkURL`), on the Reading List; `selectionText` is its words (a right click selects them).
   WinkContextActionAddLinkToReadingList,
+  /// The words in the picture (`image`, fetched, or nil should it not have come), read and copied, as Live Text does.
+  WinkContextActionCopyImageText,
 };
 
 typedef NS_ENUM(NSInteger, WinkConsoleLevel) {
@@ -154,8 +156,26 @@ NS_SWIFT_UI_ACTOR
 @property (nonatomic, copy) NSString *sourceURL;
 @property (nonatomic, copy) NSString *selectionText;
 @property (nonatomic) NSPoint location;
-/// For WinkContextActionShareImage: the picture, fetched, if it came.
+/// For WinkContextActionShareImage and WinkContextActionCopyImageText: the picture, fetched, if it came.
 @property (nonatomic, strong, nullable) NSImage *image;
+@end
+
+/// How the page on screen came over HTTPS: the certificate the site showed, and its standing.
+@interface WinkConnectionInfo : NSObject
+/// The certificate has a problem the user chose to pass (as `pageHasCertificateErrors`).
+@property (nonatomic) BOOL certificateErrors;
+/// Chromium's certificate status flags (cef_cert_status_t): what was wrong with it, and notes.
+@property (nonatomic) uint32_t certificateStatus;
+/// Who the site's certificate says it belongs to, and who signed it.
+@property (nonatomic, copy) NSString *subject;
+@property (nonatomic, copy) NSString *issuer;
+/// The organisations the certificate names for them, if it names any ("" if not).
+@property (nonatomic, copy) NSString *subjectOrganization;
+@property (nonatomic, copy) NSString *issuerOrganization;
+@property (nonatomic, copy, nullable) NSDate *validFrom;
+@property (nonatomic, copy, nullable) NSDate *validUntil;
+/// The certificates, DER-encoded: the site's own first, then each that signed the one before it.
+@property (nonatomic, copy) NSArray<NSData *> *chain;
 @end
 
 /// One network request observed in a tab (for developer/agent tooling).
@@ -249,7 +269,13 @@ NS_SWIFT_UI_ACTOR
     didFindMatches:(NSInteger)count
        activeMatch:(NSInteger)activeMatch
        finalUpdate:(BOOL)finalUpdate;
-- (void)webView:(WinkWebView *)webView didBlockRequestsTotal:(NSInteger)totalBlocked lastHost:(NSString *)host;
+/// What the content blocker refused for the tab since it last said (at most five times a second): the page's
+/// total, the last host refused, and each refusal by the site of the page that asked (its first party's
+/// registrable domain), then the site refused, with how many requests (for the session's count and the Privacy Report).
+- (void)webView:(WinkWebView *)webView
+    didBlockRequestsTotal:(NSInteger)totalBlocked
+                 lastHost:(NSString *)host
+                  blocked:(NSDictionary<NSString *, NSDictionary<NSString *, NSNumber *> *> *)blocked;
 - (void)webView:(WinkWebView *)webView
     requestPermissions:(WinkPermissionKinds)kinds
                 origin:(NSString *)origin
@@ -324,7 +350,8 @@ NS_SWIFT_UI_ACTOR
 /// as a page of Wink's own ("wink-restore://…", which no web page can link to)
 /// that sends the tab on to it at once; `historyEntries` lists the pages
 /// themselves. With fewer than two entries, the one page loads as by
-/// -initWithFrame:profile:initialURL:.
+/// -initWithFrame:profile:initialURL:, but as a page come back to: no new
+/// visit (as the page a longer list sends the tab on to).
 - (instancetype)initWithFrame:(NSRect)frame
                       profile:(WinkProfile *)profile
                       history:(NSArray<WinkHistoryEntry *> *)entries
@@ -431,6 +458,14 @@ NS_SWIFT_UI_ACTOR
 - (void)sleepKeepingHistory:(void (^)(BOOL slept))done NS_SWIFT_NAME(sleepKeepingHistory(_:));
 /// The page sleeps (-sleepKeepingHistory:).
 @property (nonatomic, readonly) BOOL pageAsleep;
+/// The processes this view's page and frames are in, as each says itself
+/// (Window › Task Manager): the page's (0 when it isn't known), and the address
+/// of a frame in each process by its number (another site's frames run in a
+/// process of their own). A frame whose process doesn't answer within a second
+/// is left out, and a page stuck in a script is known by the process it named
+/// as it started.
+- (void)askProcesses:(void (^)(int pagePid, NSDictionary<NSNumber *, NSString *> *frames))done
+    NS_SWIFT_NAME(askProcesses(_:));
 /// Loads a sleeping page again, from the tab's history, or calls off a sleep
 /// on its way. (-reload does the same for a sleeping page.)
 - (void)wake;
@@ -447,6 +482,10 @@ NS_SWIFT_UI_ACTOR
 - (void)resetZoom;
 /// Chromium's zoom level: 0 is actual size, and each step of 1 is 1.2 times bigger.
 @property (nonatomic) double zoomLevel;
+/// The level a page shows when its site has no zoom of its own: the profile's
+/// default (`partition.default_zoom_level`), which Chromium takes as Wink
+/// starts. 0 until the view has its browser.
+@property (nonatomic, readonly) double defaultZoomLevel;
 /// Whether a step is there to take: in (below the largest), out (above the
 /// smallest), back to actual size (away from it).
 @property (nonatomic, readonly) BOOL canZoomIn;
@@ -500,6 +539,9 @@ NS_SWIFT_UI_ACTOR
 /// The page on screen came over a connection whose certificate has a problem
 /// (the user chose to visit anyway): it must never be shown as secure.
 @property (nonatomic, readonly) BOOL pageHasCertificateErrors;
+/// How the page on screen came, when it came over HTTPS: nil for any other
+/// page, and before one has come.
+@property (nonatomic, readonly, nullable) WinkConnectionInfo *connectionInfo;
 
 // --- Chrome DevTools Protocol (agent automation) ---------------------------
 

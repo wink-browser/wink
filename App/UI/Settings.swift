@@ -72,6 +72,11 @@ struct GeneralSettings: View {
                 ForEach(SearchEngine.allCases) { Text($0.displayName).tag($0) }
             }
             Toggle("Reopen tabs from last session", isOn: $settings.restoreSession)
+            if PageTranslator.isAvailable {
+                Toggle("Offer to translate pages in other languages", isOn: $settings.offerTranslation)
+                    .help("A page in a language you don't read shows a button in the address bar that translates it, "
+                          + "on your Mac. View › Translate Page works either way.")
+            }
             LabeledContent("Default browser") {
                 VStack(alignment: .trailing, spacing: 4) {
                     Button("Make Wink the Default Browser") { makeDefault() }
@@ -81,13 +86,17 @@ struct GeneralSettings: View {
                 }
             }
             Section {
+                Picker("Page zoom", selection: $settings.pageZoom) {
+                    ForEach(PageZoom.choices, id: \.self) { Text("\($0)%").tag($0) }
+                }
                 Picker("Smallest font size", selection: $settings.minimumFontSize) {
                     Text("Any size").tag(0)
                     Divider()
                     ForEach([9, 10, 11, 12, 14, 18, 24], id: \.self) { Text("\($0)").tag($0) }
                 }
             } footer: {
-                Text("Text smaller than this is shown at this size. Pages already open follow when they load again.")
+                Text("Every site shows at this zoom, except those you zoom yourself. "
+                     + "Text smaller than the smallest font size is shown at that size, in pages loaded from then on.")
                     .font(.caption).foregroundStyle(.secondary)
             }
             Section("Downloads") {
@@ -107,6 +116,7 @@ struct GeneralSettings: View {
         // (Chromium keeps a download there while it waits to be told its place.)
         .onChange(of: settings.downloadFolder) { AppDelegate.shared?.applyProfilePreferences() }
         .onChange(of: settings.minimumFontSize) { AppDelegate.shared?.applyProfilePreferences() }
+        .onChange(of: settings.pageZoom) { PageZoom.changed() }
     }
 
     /// Where downloads go now (the Downloads folder, unless another was chosen and is still there).
@@ -225,7 +235,14 @@ struct PrivacySettings: View {
                 Toggle("Block third-party cookies", isOn: $settings.blockThirdPartyCookies)
                 Toggle("Send Global Privacy Control", isOn: $settings.globalPrivacyControl)
                 Toggle("Search suggestions while typing", isOn: $settings.searchSuggestions)
-                    .help("Off by default: suggestions send every keystroke to your search engine.")
+                    .help("Sends what you type, when Wink would search for it, to your search engine as you type, "
+                          + "without cookies: never an address, never from a private window. Off by default.")
+                    .onChange(of: settings.searchSuggestions) {
+                        if !settings.searchSuggestions { SearchSuggestions.shared.forget() }
+                    }
+                Toggle("Show frequently visited sites", isOn: $settings.frequentSites)
+                    .help("Offers the sites you visit most, from your history on this Mac, in the new tab bar (⌘T) "
+                          + "before you type: one a site, never one open in a tab, never in a private window.")
             } footer: {
                 Text("\(WinkContentBlocker.ruleCount) blocking rules loaded. Wink never sends your browsing data anywhere.")
                     .font(.caption).foregroundStyle(.secondary)

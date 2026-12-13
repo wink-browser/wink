@@ -1,4 +1,5 @@
 import AppKit
+import MediaPlayer
 import SwiftUI
 import CoreGraphics
 import UniformTypeIdentifiers
@@ -55,10 +56,11 @@ final class DebugDriver {
     /// starts, so nothing takes the Mac's mouse, and the stand-in's pasteboard is
     /// one of this copy's own.
     private func standInDrop(on title: String, in window: BrowserWindowController, carrying items: [NSPasteboardItem],
-                             then report: @escaping (String) -> Void) {
+                             fromThatBar: Bool = false, then report: @escaping (String) -> Void) {
         guard let shown = window.window, let content = shown.contentView else { return report("no window") }
         guard !items.isEmpty else { return report("nothing dragged") }
         let point: NSPoint
+        var addressBar: AddressBarView?
         if title == "address" {
             // The address bar of the tabs' placement, the one on screen.
             func bars(in view: NSView) -> [AddressBarView] {
@@ -67,6 +69,7 @@ final class DebugDriver {
             guard let bar = bars(in: content.superview ?? content).first(where: {
                 $0.placement == WinkSettings.shared.tabPlacement && !$0.isHiddenOrHasHiddenAncestor
             }) else { return report("no address bar") }
+            addressBar = bar
             point = bar.convert(NSPoint(x: bar.bounds.midX, y: bar.bounds.midY), to: nil)
         } else {
             let place = title == "new" ? window.newTabRowID : window.state.tabs.last(where: { $0.displayTitle == title })?.id
@@ -101,6 +104,7 @@ final class DebugDriver {
         board.clearContents()
         board.writeObjects(items)
         let drag = StandInDrag(window: shown, location: point, pasteboard: board)
+        if fromThatBar { drag.source = addressBar }  // (dragged out of that same bar: its own page's link)
         let entered = destination.draggingEntered?(drag) ?? []
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {  // (it lingers over the row a moment)
             let updated = destination.draggingUpdated?(drag) ?? []
@@ -167,6 +171,8 @@ final class DebugDriver {
             if view is NSControl, let element = NSAccessibility.unignoredDescendant(of: view) as? NSObject,
                seen.insert(ObjectIdentifier(element)).inserted {
                 found.append(element)
+            } else if !(view is NSControl), view.isAccessibilityElement(), seen.insert(ObjectIdentifier(view)).inserted {
+                found.append(view)  // (a view that is an element itself: the lock at the start of the address)
             }
             if NSStringFromClass(type(of: view)).contains("HostingView") {
                 nodes(view, depth: 0)
@@ -193,11 +199,12 @@ final class DebugDriver {
 
     /// "button "Page a" value="Playing sound" selected actions=Close Tab,Mute Tab": an element as VoiceOver reads
     /// it ("subrole=AXCloseButton" for the window's own buttons, which VoiceOver names by that).
-    private func spoken(_ object: NSObject) -> (role: String, name: String, line: String)? {
+    private func spoken(_ object: NSObject, texts: Bool = false) -> (role: String, name: String, line: String)? {
         guard let role = said(object, "accessibilityRole") as? String else { return nil }
-        let roles = ["AXButton": "button", "AXCheckBox": "checkbox", "AXRadioButton": "radio", "AXPopUpButton": "popup",
+        var roles = ["AXButton": "button", "AXCheckBox": "checkbox", "AXRadioButton": "radio", "AXPopUpButton": "popup",
                      "AXMenuButton": "menubutton", "AXLink": "link", "AXTextField": "textfield", "AXComboBox": "combobox",
                      "AXImage": "image", "AXDisclosureTriangle": "disclosure"]
+        if texts { roles["AXStaticText"] = "text" }  // (a window of words, the Privacy Report's: what it says too)
         guard let kind = roles[role] else { return nil }
         let name = (said(object, "accessibilityLabel") as? String).flatMap { $0.isEmpty ? nil : $0 }
             ?? (said(object, "accessibilityTitle") as? String) ?? ""
@@ -502,6 +509,28 @@ final class DebugDriver {
             }
         case "hide-commandbar": CommandBarController.shared.hide()
         case "query": CommandBarController.shared.debugSetQuery(argument)
+        case "commandbar-choose": CommandBarController.shared.debugChoose(Int(argument) ?? 0)  // "n": the nth row, as Return
+        case "frequent-sites":  // "on|off": Settings › Privacy › Show frequently visited sites
+            WinkSettings.shared.frequentSites = argument == "on"
+        case "search-suggestions":  // "on|off": Settings › Privacy › Search suggestions while typing
+            WinkSettings.shared.searchSuggestions = argument == "on"
+            if argument != "on" { SearchSuggestions.shared.forget() }  // (as the switch does)
+        case "search-engine":  // Settings › Search engine, by name ("duckDuckGo", "kagi", "brave", …)
+            WinkSettings.shared.searchEngine = SearchEngine(rawValue: argument) ?? .duckDuckGo
+        case "now-playing":  // what this app tells the Mac's Now Playing (Control Center, media keys), into playing.txt
+            let center = MPNowPlayingInfoCenter.default()
+            let info = (center.nowPlayingInfo ?? [:]).map { "\($0.key)=\($0.value)" }.sorted()
+            write((["state=\(center.playbackState.rawValue)"] + info).joined(separator: "\n"), to: "playing.txt")
+        case "answers":  // "path": a file of texts, one a line; the address bar's answer for each (Answers), into answers.txt:
+            // "calculation|shown|copied", "conversion|…" or "none", one a line
+            let texts = (try? String(contentsOfFile: argument, encoding: .utf8))?.components(separatedBy: "\n") ?? []
+            write(texts.map { text in
+                Answers.answer(for: text).map { "\($0.kind.rawValue)|\($0.shown)|\($0.copied)" } ?? "none"
+            }.joined(separator: "\n"), to: "answers.txt")
+        case "answer-locale":  // "en_US", "de_DE": the way answers read and write numbers; "-": the Mac's
+            Answers.localeOverride = argument == "-" || argument.isEmpty ? nil : Locale(identifier: argument)
+        case "suggest-url":  // where search suggestions are asked instead of the engine ("%s" is the text); empty: the engine
+            SearchSuggestions.shared.endpointOverride = argument.isEmpty ? nil : argument
         case "address": window?.focusAddressBar()
         case "address-type": window?.addressEditor.debugType(argument)
         case "address-key": window?.addressEditor.debugKey(argument)
@@ -560,6 +589,9 @@ final class DebugDriver {
                 app.lastActiveWindow = app.windows[index]
                 app.windows[index].window?.makeKeyAndOrderFront(nil)
             }
+        case "display-option":  // "contrast|transparency|differentiate|invert|motion on|off|system": as if the Mac's Accessibility › Display setting were so, for Wink and Chromium alike (a test never changes the Mac's)
+            let parts = argument.split(separator: " ").map(String.init)
+            if parts.count == 2 { DisplayOptionsStandIn.set(parts[0], parts[1] == "on" ? true : parts[1] == "off" ? false : nil) }
         case "reduce-motion":  // "on" / "off": as if the Mac's Reduce Motion were so (a test never changes it); "system" follows it again
             Motion.shared.override = argument == "on" ? true : argument == "off" ? false : nil
         case "motion-clear": window?.root.content.agentOverlay.clearDebugEffects()  // forget the effects drawn so far
@@ -737,6 +769,75 @@ final class DebugDriver {
             model.answerHidden = false
         case "winky-running": AgentPanelModel.shared.isRunning.toggle()
         case "import-window": AppDelegate.shared?.showImport(nil)
+        case "task-manager": TaskManager.show()  // Window › Task Manager (state: "task manager open=")
+        case "privacy-report": PrivacyReportWindow.show()  // Wink › Privacy Report (state: "privacy report open=")
+        case "privacy-report-close": PrivacyReportWindow.close()
+        case "privacy-report-close-tab":  // ⌘W while the Privacy Report is the key window
+            app.closeTab(inFront: PrivacyReportWindow.debugWindow)
+        case "privacy-report-show":  // "websites" or "trackers": a click on that half of its switch
+            if let showing = PrivacyReportModel.Showing(rawValue: argument) { PrivacyReportWindow.model.showing = showing }
+        case "privacy-report-open":  // "w <website>" or "t <tracker>": a click on that row's disclosure triangle
+            PrivacyReportWindow.model.opened.insert(argument)
+        case "privacy-report-seed":  // "<site> <tracker,tracker|-> <days ago>": as if that site was used then
+            let fields = argument.split(separator: " ").map(String.init)
+            if fields.count == 3, let days = Double(fields[2]) {
+                PrivacyReport.shared.debugSeed(site: fields[0], trackers: fields[1] == "-" ? [] : fields[1].split(separator: ",").map(String.init),
+                                               daysAgo: days)
+            }
+        case "privacy-report-save": PrivacyReport.shared.saveNow()  // (what waits to be written, written now)
+        case "privacy-report-clear": PrivacyReport.shared.forget()  // (a section's own start)
+        case "privacy-report-appearance":  // "light", "dark", or "-" (the Mac's): the report's window in that (for snapshot-report)
+            PrivacyReportWindow.debugWindow?.appearance = argument == "light" ? NSAppearance(named: .aqua)
+                : argument == "dark" ? NSAppearance(named: .darkAqua) : nil
+        case "snapshot-report":  // the Privacy Report's window as drawn (never shown), into privacy-report.png
+            if let view = PrivacyReportWindow.debugWindow?.contentView, let directory {
+                let bounds = view.bounds, scale: CGFloat = 2
+                if let context = CGContext(data: nil, width: Int(bounds.width * scale), height: Int(bounds.height * scale),
+                                           bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                           bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue) {
+                    context.scaleBy(x: scale, y: scale)
+                    view.effectiveAppearance.performAsCurrentDrawingAppearance {
+                        context.setFillColor(NSColor.windowBackgroundColor.cgColor)
+                    }
+                    context.fill(CGRect(origin: .zero, size: bounds.size))
+                    context.translateBy(x: 0, y: bounds.height)
+                    context.scaleBy(x: 1, y: -1)
+                    view.layer?.render(in: context)
+                    if let image = context.makeImage() {
+                        try? NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:])?
+                            .write(to: directory.appendingPathComponent("privacy-report.png"))
+                    }
+                }
+            }
+        case "network-log":  // the requests the tab in front made, as the engine noted them, into network.txt
+            let entries = window?.activeTab?.webView?.recentNetworkEntries() ?? []
+            write(entries.map { "\($0.blocked ? "blocked" : "allowed") \($0.resourceType) \($0.statusCode) \($0.url)" }
+                .joined(separator: "\n"), to: "network.txt")
+        case "history-retention":  // "<days>": Settings › Privacy › Keep history for (0: forever)
+            if let days = Int(argument) { WinkSettings.shared.historyRetentionDays = days }
+        // View › Listen to Page (⇧⌘U) for the tab in front, or Stop Listening (state: "listening phase=").
+        case "listen": app.listenAction(nil)
+        case "listen-pause": Listening.shared.pause()
+        case "listen-resume": Listening.shared.resume()
+        case "listen-next": Listening.shared.next()  // the player's buttons
+        case "listen-previous": Listening.shared.previous()
+        case "listen-stop": Listening.shared.stop()
+        case "listen-speed": if let speed = Double(argument) { Listening.shared.speed = speed }  // "1.5": the player's menu
+        case "listen-rate": Listening.shared.testRate = Float(argument)  // "0.9": the synthesizer's own rate, for quick tests; "off"
+        case "task-manager-close": TaskManager.close()
+        case "task-manager-measure": TaskManager.model.refresh()  // a measure now, as End Process makes
+        case "task-manager-close-tab":  // ⌘W while the Task Manager is the key window
+            app.closeTab(inFront: TaskManager.debugWindow)
+        case "task-manager-end":  // "name": its End Process, with the rows of that name selected
+            TaskManager.model.end(Set(TaskManager.model.rows.filter { $0.name == argument }.map(\.id)))
+        case "task-manager-show":  // "name": a double-click on that row
+            if let row = TaskManager.model.rows.first(where: { $0.name == argument }) { TaskManager.model.show(row.id) }
+        case "task-manager-sort":  // "memory", "cpu" or "name": a click on that column's heading (largest first)
+            switch argument {
+            case "cpu": TaskManager.model.sortOrder = [KeyPathComparator(\.cpu, order: .reverse)]
+            case "name": TaskManager.model.sortOrder = [KeyPathComparator(\.name)]
+            default: TaskManager.model.sortOrder = [KeyPathComparator(\.memory, order: .reverse)]
+            }
         case "bookmarks-import":  // "path": File › Import Bookmarks from File…, the file already chosen; how it went: bookmarksfile.txt
             let asked = window
             BookmarksFile.importFile(URL(fileURLWithPath: argument)) { [weak self] result in
@@ -855,12 +956,14 @@ final class DebugDriver {
             // VoiceOver itself, and Chrome's own application class, which Wink doesn't use, for this switch).
             let enhanced = NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface")
             NSApp.accessibilitySetValue(true, forAttribute: enhanced)
+            // ("ax privacy-report": the Privacy Report's window instead of the browser window in front.)
+            let other = command == "ax" && argument == "privacy-report" ? PrivacyReportWindow.debugWindow : nil
             let target = window
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [self] in
                 defer { NSApp.accessibilitySetValue(false, forAttribute: enhanced) }
-                let controls = target?.window.map { accessibleControls(in: $0) } ?? []
+                let controls = (other ?? target?.window).map { accessibleControls(in: $0) } ?? []
                 if command == "ax" {
-                    write(controls.compactMap { spoken($0)?.line }.joined(separator: "\n"), to: "ax.txt")
+                    write(controls.compactMap { spoken($0, texts: other != nil)?.line }.joined(separator: "\n"), to: "ax.txt")
                     return
                 }
                 let parts = argument.components(separatedBy: " | ")
@@ -958,6 +1061,25 @@ final class DebugDriver {
             mouse(.leftMouseDragged, at: argument.split(separator: " ").compactMap { Double($0) }, in: window)
         case "release":  // "x y": the button comes up there
             mouse(.leftMouseUp, at: argument.split(separator: " ").compactMap { Double($0) }, in: window)
+        // A drag from the address bar at rest, without AppKit's (which would take the Mac's own mouse): never "press" and
+        // "drag" more than 2 points there. What it would carry (PageLink) is written as the drag writes it, into a
+        // pasteboard of the test's own, and then into drag.txt ("none": a press there is only ever a click).
+        case "address-drag":
+            let board = NSPasteboard(name: NSPasteboard.Name("app.wink.test.drag"))
+            board.clearContents()
+            var lines = ["none"]
+            if let link = PageLink.of(window?.state.activeTab) {
+                board.writeObjects([link.pasteboardItem])
+                let image = link.image(icon: window?.state.activeTab?.favicon)
+                lines = [NSPasteboard.PasteboardType.URL, PageLink.nameType, .string].map { "\($0.rawValue)=\(board.string(forType: $0) ?? "-")" }
+                    + ["image=\(Int(image.size.width))x\(Int(image.size.height)) drawn=\(image.cgImage(forProposedRect: nil, context: nil, hints: nil) != nil)"]
+            }
+            board.releaseGlobally()
+            if let window, let bar = window.addressEditor.bar {  // (its middle, in points from the window's top-left)
+                let box = window.root.convert(bar.bounds, from: bar)
+                lines.append("bar=\(Int(box.midX)) \(Int(box.midY))")
+            }
+            write(lines.joined(separator: "\n"), to: "drag.txt")
         // A tab's drag, without AppKit's (which would take the Mac's own mouse): never "press" and "drag" on a tab's row.
         case "tab-drag":  // "title": that tab's row hands over its drag, as SwiftUI asks it to; the kinds it hands over land in dragtypes.txt
             if let window, let tab = window.state.tabs.last(where: { $0.displayTitle == argument }) {
@@ -971,7 +1093,7 @@ final class DebugDriver {
                 return item
             }
             standInDrop(on: argument, in: window, carrying: tab.map { [$0] } ?? []) { [weak self] in self?.write($0, to: "drop.txt") }
-        case "link-drop":  // "title|new|address url|text|file|pagefile value[ | value…]": a drag of links, words or files let
+        case "link-drop":  // "title|new|address|address-own url|text|file|pagefile value[ | value…]": a drag of links, words or files let
             // go of on that tab's row (or the New Tab row, or the address bar); how it went lands in drop.txt
             guard let window else { write("no window", to: "drop.txt"); break }
             // (A title with spaces: the words up to the kind.)
@@ -979,8 +1101,10 @@ final class DebugDriver {
             guard let kind = words.firstIndex(where: { ["url", "text", "file", "pagefile"].contains($0) }), kind > 0 else {
                 write("say what: url, text, file or pagefile", to: "drop.txt"); break
             }
+            // ("address-own": the address bar, the drag having come out of it: its page's own link, dragged and let go of there.)
             let place = words[..<kind].joined(separator: " ")
-            standInDrop(on: place, in: window, carrying: carried(words[kind...].joined(separator: " "))) { [weak self] in
+            standInDrop(on: place == "address-own" ? "address" : place, in: window, carrying: carried(words[kind...].joined(separator: " ")),
+                        fromThatBar: place == "address-own") { [weak self] in
                 self?.write($0, to: "drop.txt")
             }
         case "tab-drag-began":  // "x y": as AppKit tells the row's hosting view, the drag began there, on the screen
@@ -1067,6 +1191,13 @@ final class DebugDriver {
                 HistoryEntry(url: "http://wink-history-fill.test/\($0)", title: "Fill \($0)", visitCount: 1,
                              lastVisit: start.addingTimeInterval(-Double($0) * 60))
             })
+        case "history-visits":  // "url count days[ title]": that page visited that many times, the last that many days ago
+            let parts = argument.split(separator: " ", maxSplits: 3).map(String.init)
+            if parts.count >= 3, let count = Int(parts[1]), let days = Double(parts[2]) {
+                _ = HistoryStore.shared.importVisits([HistoryEntry(url: parts[0], title: parts.count > 3 ? parts[3] : "",
+                                                                   visitCount: count,
+                                                                   lastVisit: Date().addingTimeInterval(-days * 86_400))])
+            }
         case "history-view-age":  // "url days": that page last visited that many days ago (at this time of day)
             let parts = argument.split(separator: " ").map(String.init)
             if parts.count == 2, let days = Double(parts[1]) {
@@ -1169,7 +1300,8 @@ final class DebugDriver {
                                 "clickCount": 1,
                             ], timeout: 5)
                         }
-                        for _ in 0..<30 where view.capturedContextMenu == nil { try? await Task.sleep(for: .milliseconds(50)) }
+                        // (Up to 5 s: at the end of a long run, a page can take more than a second to answer.)
+                        for _ in 0..<100 where view.capturedContextMenu == nil { try? await Task.sleep(for: .milliseconds(50)) }
                         if let menu = view.capturedContextMenu { text = menu.joined(separator: "\n") }
                     } else {
                         text = "(no such element)"
@@ -1183,6 +1315,18 @@ final class DebugDriver {
             let png = board.data(forType: .png).flatMap { NSBitmapImageRep(data: $0) }
             try? "text=\(board.string(forType: .string) ?? "") types=\(types) picture=\(png.map { "\($0.pixelsWide)x\($0.pixelsHigh)" } ?? "none")"
                 .write(to: directory!.appendingPathComponent("copied.txt"), atomically: true, encoding: .utf8)
+        case "site-info":  // "close": the site's information goes; "certificate": its Show Certificate button
+            if argument == "close" { window?.siteInfo.close() }
+            if argument == "certificate" { window?.siteInfo.showCertificate() }
+        case "connection":  // how the page in front came over HTTPS (the engine's own account), into connection.txt
+            let info = window?.state.activeTab?.webView?.connectionInfo
+            let dates = ISO8601DateFormatter()
+            let text = info.map {
+                "errors=\($0.certificateErrors) status=\(String($0.certificateStatus, radix: 16)) subject=\($0.subject) "
+                    + "issuer=\($0.issuer) from=\($0.validFrom.map(dates.string) ?? "-") "
+                    + "until=\($0.validUntil.map(dates.string) ?? "-") chain=\($0.chain.count)"
+            } ?? "none"
+            try? text.write(to: directory!.appendingPathComponent("connection.txt"), atomically: true, encoding: .utf8)
         case "downloads": window?.state.downloadsVisible.toggle()
         case "render":  // draws a piece of interface that lives outside the window into <name>.png
             switch argument {
@@ -1191,6 +1335,10 @@ final class DebugDriver {
             case "popups":
                 if let window, let tab = window.state.activeTab {
                     render(PopupsPopover(tab: tab, controller: window), name: "popups", in: window)
+                }
+            case "site-info":  // what the lock at the start of the address shows, for the tab in front
+                if let tab = window?.state.activeTab, let info = SiteInfo.of(tab) {
+                    render(SiteInfoPopover(info: info, showCertificate: {}), name: "site-info", in: window)
                 }
             case "shields":  // the privacy shield's popover, for the tab in front
                 if let tab = window?.state.activeTab { render(ShieldsPopover(tab: tab), name: "shields", in: window) }
@@ -1298,6 +1446,47 @@ final class DebugDriver {
         case "download-folder":  // "<path>" or "downloads": as if that folder were chosen in Settings (no panel)
             WinkSettings.shared.downloadFolder = argument == "downloads" ? "" : argument
             AppDelegate.shared?.applyProfilePreferences()
+        case "engine-pref":  // "<name>": the everyday profile's Chromium preference, as JSON, into pref.txt; "<name> <json>" sets it
+            let parts = argument.split(separator: " ", maxSplits: 1).map(String.init)
+            if parts.count > 1, let data = parts[1].data(using: .utf8),
+               let value = try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed]) {
+                var error: NSString?
+                let done = WinkProfile.default.setPreference(parts[0], value: value, error: &error)
+                write("set=\(done) error=\(error ?? "-")", to: "pref.txt")
+            } else if let name = parts.first {
+                let value = WinkProfile.default.preferenceValue(forName: name)
+                let text = value.flatMap { try? JSONSerialization.data(withJSONObject: $0, options: [.fragmentsAllowed, .sortedKeys]) }
+                    .flatMap { String(data: $0, encoding: .utf8) } ?? "nil"
+                write(text, to: "pref.txt")
+            }
+        case "translate-languages":  // "<codes, comma separated>": the languages Translate Page takes you to read; "system": the Mac's
+            PageTranslator.preferredOverride = argument == "system" ? nil
+                : argument.split(separator: ",").map { String($0).trimmingCharacters(in: .whitespaces) }
+        case "translate-status":  // "<source> <target>": whether the Mac can translate between them, into translate.txt
+            let languages = argument.split(separator: " ").map(String.init)
+            if languages.count == 2 {
+                Task { @MainActor [weak self] in
+                    let status = await PageTranslator.status(from: languages[0], to: languages[1])
+                    self?.write(status, to: "translate.txt")
+                }
+            }
+        case "translate-align":  // "<json>": PageTranslator.repaired on {"runs": [[piece|null, words, keep]], "pieces": [[id, keep, styled, original?]], "source"?, "target"?}, into translate.txt
+            if let data = argument.data(using: .utf8), let value = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let runs = value["runs"] as? [[Any]], let pieces = value["pieces"] as? [[Any]] {
+                let given = PageTranslator.repaired(
+                    runs.map { PageTranslator.Run(piece: $0[0] as? Int, text: $0[1] as? String ?? "", keep: $0[2] as? Bool ?? false) },
+                    to: pieces.map { (id: $0[0] as? Int ?? -1, keep: $0[1] as? Bool ?? false, styled: $0[2] as? Bool ?? false) },
+                    originals: pieces.map { $0.count > 3 ? $0[3] as? String ?? "" : "" },
+                    source: value["source"] as? String, target: value["target"] as? String)
+                let answer = (try? JSONSerialization.data(withJSONObject: given.map { $0.map { $0 as Any } ?? NSNull() }))
+                    .flatMap { String(data: $0, encoding: .utf8) } ?? "?"
+                write(answer, to: "translate.txt")
+            }
+        case "offer-translation":  // "on" / "off": Settings' "Offer to translate pages in other languages"
+            WinkSettings.shared.offerTranslation = argument == "on"
+        case "page-zoom":  // "<percent>": Settings' page zoom
+            WinkSettings.shared.pageZoom = Int(argument) ?? 100
+            PageZoom.changed()
         case "min-font":  // "<size>": Settings' smallest font size (0: any size)
             WinkSettings.shared.minimumFontSize = Int(argument) ?? 0
             AppDelegate.shared?.applyProfilePreferences()
@@ -1317,12 +1506,22 @@ final class DebugDriver {
         case "state":
             var lines: [String] = []
             for window in NSApp.windows {
-                lines.append("window \(window.windowNumber) visible=\(window.isVisible) key=\(window.isKeyWindow) frame=\(NSStringFromRect(window.frame)) title=\(window.title) class=\(type(of: window))")
+                lines.append("window \(window.windowNumber) visible=\(window.isVisible) key=\(window.isKeyWindow) frame=\(NSStringFromRect(window.frame)) title=\(window.title) class=\(type(of: window)) alpha=\(window.alphaValue)")
             }
             lines.append("windows open=\(app.windows.count) in memory=\(BrowserWindowController.liveCount)")
+            let display = DisplayOptions.shared
+            lines.append("display contrast=\(display.increaseContrast) transparency=\(display.reduceTransparency) "
+                         + "differentiate=\(display.differentiateWithoutColor) motion=\(Motion.shared.reduced)")
             lines.append("sleeper pressure=\(TabSleeper.shared.pressure) minutes=\(WinkSettings.shared.tabSleepMinutes) "
                          + "low-power=\(TabSleeper.shared.lowPower)")
             lines.append("tab drag listening=\(TabDrag.listening) steady=\(TabDrag.steady) dragged=\(TabDrag.draggedTab?.tab.displayTitle ?? "-")")
+            lines.append("suggestions on=\(WinkSettings.shared.searchSuggestions) asked=\(SearchSuggestions.shared.asked) "
+                         + "kept=\(SearchSuggestions.shared.keptCount)")
+            lines.append(CommandBarController.shared.debugSummary)
+            lines.append("task manager open=\(TaskManager.isOpen) "
+                         + "timer=\(TaskManager.model.isMeasuring) rows=\(TaskManager.model.debugRows)")
+            lines.append(Listening.shared.debugSummary)
+            lines.append(PrivacyReport.shared.debugSummary)
             for screen in NSScreen.screens {
                 lines.append("screen frame=\(NSStringFromRect(screen.frame)) visible=\(NSStringFromRect(screen.visibleFrame))")
             }
@@ -1335,11 +1534,15 @@ final class DebugDriver {
                     lines.append("  prompt title=\(prompt.title) | message=\(prompt.message.replacingOccurrences(of: "\n", with: " / ")) | fields=\(prompt.fields.map(\.label)) | buttons=\(prompt.buttons.map(\.title))")
                 }
                 for tab in s.tabs {
-                    lines.append("  tab \(AgentHub.shortID(tab)) asleep=\(tab.isAsleep) postponed=\((tab.sleepPostponedUntil ?? .distantPast) > Date()) loading=\(tab.isLoading) back=\(tab.canGoBack) forward=\(tab.canGoForward) kept=\(tab.keptHistory.map { "\($0.index + 1)/\($0.pages.count)" } ?? "-") restoring=\(tab.webView?.restoringHistory ?? false) failure=\(tab.loadFailure.map { String($0.code) } ?? "none") certificate=\(tab.certificateError.map { "\($0.errorCode) passable=\($0.allowsException) strict=\($0.strictTransport) subject=\($0.subject) issuer=\($0.issuer)" } ?? "none") insecure=\(tab.hasCertificateProblem) waiting=\(tab.hasWaitingCard || tab.hasWaitingDialog) reader=\(tab.reader != nil ? "on" : tab.readerAvailable ? "available" : "-") zoom=\(tab.zoomPercent) title=\(tab.title.prefix(60)) owner=\(tab.agentOwnerName ?? "-") view=\(tab.webView.map { "\(NSStringFromRect($0.frame)) hidden=\($0.isHidden) super=\($0.superview != nil)" } ?? "nil") \(tab.url)")
+                    lines.append("  tab \(AgentHub.shortID(tab)) asleep=\(tab.isAsleep) postponed=\((tab.sleepPostponedUntil ?? .distantPast) > Date()) loading=\(tab.isLoading) back=\(tab.canGoBack) forward=\(tab.canGoForward) kept=\(tab.keptHistory.map { "\($0.index + 1)/\($0.pages.count)" } ?? "-") restoring=\(tab.webView?.restoringHistory ?? false) failure=\(tab.loadFailure.map { String($0.code) } ?? "none") certificate=\(tab.certificateError.map { "\($0.errorCode) passable=\($0.allowsException) strict=\($0.strictTransport) subject=\($0.subject) issuer=\($0.issuer)" } ?? "none") insecure=\(tab.hasCertificateProblem) waiting=\(tab.hasWaitingCard || tab.hasWaitingDialog) reader=\(tab.reader != nil ? "on" : tab.readerAvailable ? "available" : "-") zoom=\(tab.zoomPercent) blocked=\(tab.blockedCount) title=\(tab.title.prefix(60)) owner=\(tab.agentOwnerName ?? "-") view=\(tab.webView.map { "\(NSStringFromRect($0.frame)) hidden=\($0.isHidden) super=\($0.superview != nil)" } ?? "nil") \(tab.url)")
                 }
                 if let words = s.translation {
                     let text = words.text.replacingOccurrences(of: "\n", with: " / ")
                     lines.append("  translation text=\(text) | at=\(Int(words.point.x.rounded())),\(Int(words.point.y.rounded())) | tab=\(words.tabID == s.activeTabID ? "front" : "other")")
+                }
+                if let tab = s.activeTab, tab.hasCrashed {  // what stands in for its page (PageFailureView)
+                    let text = CrashText.describe(endedInTaskManager: tab.endedInTaskManager)
+                    lines.append("  stopped page: \(text.title) | \(text.detail)")
                 }
                 if let tab = s.activeTab, let failure = tab.loadFailure, tab.certificateError == nil {
                     let text = FailureText.describe(failure)
@@ -1371,6 +1574,18 @@ final class DebugDriver {
                 find(controller.root)
                 lines.append("  buttons \(buttons.joined(separator: " "))")
                 lines.append("  \(controller.addressEditor.debugSummary)")
+                lines.append("  translate button=\(controller.addressEditor.translateButtonSummary) "
+                             + "tab=\(s.activeTab.map { PageTranslator.summary($0.translation) } ?? "-") "
+                             + "keeps=\(s.activeTab?.translatesFrom ?? "-") download=\(s.languageDownload.map { "\($0.source)>\($0.target)" } ?? "-") "
+                             + "requests=\(s.activeTab?.translationRequests ?? 0)")
+                // The lock's information: where its target is, whether it's up, and what it says of the page in front.
+                let site = s.activeTab.flatMap(SiteInfo.of)
+                lines.append("  site info target=\(controller.addressEditor.siteInfoTargetSummary) shown=\(controller.siteInfo.isShown) "
+                             + "kind=\(site?.kind.rawValue ?? "-") to=\(site?.certificate?.subject ?? "-") "
+                             + "by=\(site?.certificate?.issuer ?? "-") "
+                             + "until=\(site?.certificate?.validUntil.map { ISO8601DateFormatter().string(from: $0) } ?? "-") "
+                             + "chain=\(site?.certificate?.chain.count ?? 0) certificate=\(controller.siteInfo.certificateShown ?? "-") "
+                             + "problem=\(site.map { $0.problem.isEmpty ? "-" : $0.problem } ?? "-")")
                 lines.append("  zoom chip=\(controller.addressEditor.zoomChipSummary) notice=\(s.notice ?? "-") "
                              + "kept=[\(SiteZoom.keptHosts.joined(separator: ","))]")
                 // Hide Distracting Items: whether parts are being picked, what is outlined and where in the window (from
@@ -1388,6 +1603,12 @@ final class DebugDriver {
                 }
                 lines.append("  keys=\(controller.root.content.keysDescription) " + controller.history.debugSummary)
                 lines.append("  " + controller.bookmarks.debugSummary)
+                var listenBar = "-"
+                if let frame = controller.root.content.listenBarFrame {
+                    let box = controller.root.convert(frame, from: controller.root.content.subviews.first)
+                    listenBar = "\(Int(box.minX.rounded())),\(Int(box.minY.rounded())),\(Int(box.width.rounded())),\(Int(box.height.rounded()))"
+                }
+                lines.append("  listen bar=\(listenBar)")
                 lines.append("  hiding picking=\(picker.isOn) outlined=\(outlined) hidden-now=\(s.hiddenThisTime) bar=\(bar) "
                              + "last=[\(picker.lastHidden.joined(separator: " , "))] "
                              + "told=[\(s.activeTab?.hiddenItemsTold?.script.pages.joined(separator: " , ") ?? "")] "
@@ -1410,7 +1631,8 @@ final class DebugDriver {
                 lines.append("  cards waiting=\(s.prompts.filter { !shownIDs.contains($0.id) }.map(\.title))")
                 lines.append("  page questions waiting=\(s.tabs.filter(\.hasWaitingDialog).map(\.displayTitle)) "
                              + "silenced=\(s.tabs.filter { $0.webView?.silencesJavaScriptDialogs == true }.map(\.displayTitle)) "
-                             + "crashed=\(s.tabs.filter(\.hasCrashed).map(\.displayTitle))")
+                             + "crashed=\(s.tabs.filter(\.hasCrashed).map(\.displayTitle)) "
+                             + "ended=\(s.tabs.filter(\.endedInTaskManager).map(\.displayTitle))")
                 // Pages whose process the engine ended because they held on to a tab that was sent elsewhere
                 // (in all windows, since launch). A page that is only slow must never be one of them.
                 lines.append("  pages ended to leave=\(WinkWebView.pagesEndedToLeave)")
@@ -1456,6 +1678,8 @@ final class DebugDriver {
             let siteData = WebsiteData.shared
             lines.append("website-data looks=\(siteData.looks) looking=\(siteData.isLooking) sites=["
                          + siteData.sites.map { "\($0.name)=\($0.kinds.sorted().map(\.name).joined(separator: "+"))" }.joined(separator: ",") + "]")
+            let engineDefault = window?.state.activeTab?.webView.map { Int((pow(1.2, $0.defaultZoomLevel) * 100).rounded()) }
+            lines.append("page-zoom setting=\(WinkSettings.shared.pageZoom) engine-default=\(engineDefault.map(String.init) ?? "-")")
             lines.append("text smallest=\(WinkSettings.shared.minimumFontSize) "
                          + "engine=\(WinkProfile.default.preferenceValue(forName: "webkit.webprefs.minimum_font_size") ?? "nil")")
             let waiting = DownloadAsking.shared.waiting
@@ -1497,7 +1721,9 @@ private final class StandInDrag: NSObject, NSDraggingInfo {
     var draggingSourceOperationMask: NSDragOperation { .move }
     var draggedImageLocation: NSPoint { draggingLocation }
     var draggedImage: NSImage? { nil }
-    var draggingSource: Any? { nil }
+    /// Where the drag began, if in Wink: the address bar it came out of ("address-own").
+    var source: AnyObject?
+    var draggingSource: Any? { source }
     var draggingSequenceNumber: Int { 1 }
     var springLoadingHighlight: NSSpringLoadingHighlight { .none }
     func slideDraggedImage(to screenPoint: NSPoint) {}

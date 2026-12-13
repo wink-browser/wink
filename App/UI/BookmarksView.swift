@@ -327,8 +327,7 @@ struct BookmarksListView: View {
                         if let item { Button(item.title, action: item.perform) } else { Divider() }
                     }
                 } primaryAction: { urls in
-                    let command = NSApp.currentEvent?.modifierFlags.contains(.command) ?? false
-                    browser.open(browser.ordered(urls), inNewTab: command)
+                    browser.open(browser.ordered(urls), inNewTab: NSEvent.choosingWithCommand)
                 }
                 .onDeleteCommand { browser.delete(browser.selection) }
                 .onChange(of: browser.renamingEnded) { listHasKeys = true }

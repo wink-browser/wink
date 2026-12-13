@@ -123,6 +123,29 @@ final class HistoryStore: @unchecked Sendable {
         }
     }
 
+    /// The sites visited most, one page each, for the new tab bar (⌘T) and the address bar before anything is
+    /// typed, as Safari's Frequently Visited and Chrome's shortcuts offer them. A page's visits weigh less the
+    /// longer ago the last one was (as `search` ranks them), a site weighs what its pages do, and it counts once
+    /// it has been visited twice; it's offered by its page visited most. Never a page starting with one of
+    /// `prefixes` (a search engine's results: they'd say what was searched), nor a site in `hosts` (open in a tab).
+    func frequentSites(limit: Int, excludingHosts hosts: Set<String>, excludingPrefixes prefixes: [String]) -> [HistoryEntry] {
+        guard limit > 0 else { return [] }
+        let skipped = prefixes.indices.map { "url LIKE ?\($0 + 3) || '%'" }.joined(separator: " OR ")
+        let rows: [HistoryEntry] = queue.sync {
+            query("""
+                SELECT url, title, visit_count, last_visit FROM (
+                  SELECT url, title, visit_count, last_visit, host,
+                         ROW_NUMBER() OVER (PARTITION BY host
+                           ORDER BY visit_count / (1.0 + (?2 - last_visit) / 86400.0) DESC, url) AS place,
+                         SUM(visit_count / (1.0 + (?2 - last_visit) / 86400.0)) OVER (PARTITION BY host) AS weight,
+                         SUM(visit_count) OVER (PARTITION BY host) AS visits
+                  FROM visits WHERE host != ''\(skipped.isEmpty ? "" : " AND NOT (\(skipped))")
+                ) WHERE place = 1 AND visits >= 2 ORDER BY weight DESC, host LIMIT ?1
+                """, [limit + hosts.count, Date().timeIntervalSince1970] + prefixes)
+        }
+        return Array(rows.filter { !hosts.contains(Site.host(of: $0.url)) }.prefix(limit))
+    }
+
     /// Visits brought in from another browser. A page Wink already knows
     /// keeps the higher count and the later visit. Returns how many were stored.
     func importVisits(_ entries: [HistoryEntry]) -> Int {

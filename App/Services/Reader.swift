@@ -37,10 +37,10 @@ enum ReaderScripts {
     })()
     """#
 
-    /// The article: its words and pictures rebuilt in a document of their own
-    /// (one that runs nothing and loads nothing), with its title, author, site,
-    /// date, language and length. `ok` is false for a page with too little to read.
-    static let extract = #"""
+    /// The start of `extract`, which Listen to Page shares: finds the article in the page (`top`, the box with the
+    /// most to read, and `parts`, it and its neighbours that read like it) and what in it is no part of it (`junk`).
+    /// What follows it ends the function it starts.
+    static let findArticle = #"""
     (() => {
       const doc = document, body = doc.body;
       if (!body) return { ok: false };
@@ -166,6 +166,26 @@ enum ReaderScripts {
         parts.push(top);
       }
 
+      // Inside the article: what is no part of it (a share box, a list of other stories, what can't be seen).
+      const junk = (node) => {
+        const name = node.localName;
+        if (DROP.has(name) || !visible(node)) return true;
+        const role = node.getAttribute('role');
+        if (role && NOT_CONTENT.has(role)) return true;
+        if (name === 'header' && textLength(node) < 400 && !node.querySelector('p')) return true;
+        const match = names(node);
+        if (match.trim() && UNLIKELY.test(match) && (textLength(node) < 200 || linkDensity(node) > 0.5)) return true;
+        if (BYLINE.test(match) && textLength(node) < 120 && !node.querySelector('p, h2, h3, h4, img, picture, figure')) return true;
+        if ((name === 'div' || name === 'section' || name === 'ul' || name === 'ol' || name === 'table') && textLength(node) < 500 && linkDensity(node) > 0.5) return true;
+        return false;
+      };
+    """#
+
+    /// The article: its words and pictures rebuilt in a document of their own
+    /// (one that runs nothing and loads nothing), with its title, author, site,
+    /// date, language and length. `ok` is false for a page with too little to read.
+    static let extract = findArticle + #"""
+
       // The article rebuilt in a document that runs nothing and loads nothing.
       const out = doc.implementation.createHTMLDocument('');
       const root = out.createElement('div');
@@ -194,19 +214,6 @@ enum ReaderScripts {
           if (!fallback && /^data:image\/(png|jpe?g|gif|webp|avif);base64,/i.test(address) && address.length > 400) fallback = address;
         }
         return fallback;
-      };
-      // Inside the article: what is no part of it (a share box, a list of other stories, what can't be seen).
-      const junk = (node) => {
-        const name = node.localName;
-        if (DROP.has(name) || !visible(node)) return true;
-        const role = node.getAttribute('role');
-        if (role && NOT_CONTENT.has(role)) return true;
-        if (name === 'header' && textLength(node) < 400 && !node.querySelector('p')) return true;
-        const match = names(node);
-        if (match.trim() && UNLIKELY.test(match) && (textLength(node) < 200 || linkDensity(node) > 0.5)) return true;
-        if (BYLINE.test(match) && textLength(node) < 120 && !node.querySelector('p, h2, h3, h4, img, picture, figure')) return true;
-        if ((name === 'div' || name === 'section' || name === 'ul' || name === 'ol' || name === 'table') && textLength(node) < 500 && linkDensity(node) > 0.5) return true;
-        return false;
       };
       let images = 0, size = 0;
       const LIMIT = 4000000;  // bytes of Reader's page, near enough: an article, not a library

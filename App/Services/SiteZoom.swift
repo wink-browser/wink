@@ -40,15 +40,15 @@ enum SiteZoom {
         for tab in AppDelegate.shared?.allTabs ?? [] { resetIfForgotten(tab) }
     }
 
-    /// A tab now on a forgotten host goes back to actual size: in the everyday
-    /// profile, that is Chromium forgetting the host in memory too. (A private
+    /// A tab now on a forgotten host goes back to the default zoom (PageZoom):
+    /// in the everyday profile, that is Chromium forgetting the host in memory too. (A private
     /// window opened since starts from that memory; it is put right as well,
     /// but only the everyday profile's reset settles it.)
     static func resetIfForgotten(_ tab: Tab) {
         guard !forgotten.isEmpty, let view = tab.webView else { return }
         let host = Site.host(of: tab.url)
         guard forgotten.contains(host) else { return }
-        if view.zoomLevel != 0 { view.zoomLevel = 0 }
+        if !PageZoom.same(view.zoomLevel, PageZoom.level) { PageZoom.reset(tab) }
         if tab.profile === WinkProfile.default { forgotten.remove(host) }
     }
 

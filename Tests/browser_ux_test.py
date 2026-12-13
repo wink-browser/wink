@@ -14,8 +14,10 @@ pass. Name one or more sections to run only those.
 import base64
 import ctypes
 import ctypes.util
+import hashlib
 import http.server
 import json
+import math
 import os
 import plistlib
 import re
@@ -178,6 +180,21 @@ def late_article_page():
             f"<script>setTimeout(() => {{ document.getElementById('slot').innerHTML = {json.dumps(article)} }}, 900)</script>").encode()
 
 
+# Plays a stream a canvas draws in each of the page's videos, muted (so it may
+# play by itself): a video with no address of its own, as most video sites have.
+PLAYING_STREAMS = ("(() => { const c = document.createElement('canvas'); c.width = 320; c.height = 180;"
+                   " const x = c.getContext('2d'); let n = 0;"
+                   " setInterval(() => { x.fillStyle = 'hsl(' + (n++ * 7 % 360) + ',70%,50%)'; x.fillRect(0, 0, 320, 180); }, 50);"
+                   " return Promise.all([...document.querySelectorAll('video')].map(v => {"
+                   " v.muted = true; v.srcObject = c.captureStream(20); return v.play(); }))"
+                   ".then(() => 'playing', e => 'play ' + e.name); })()")
+
+
+# Listen to Page's marks on a page: [the sentence marked, the word marked] (null where nothing is marked).
+LISTEN_MARKS = ("JSON.stringify(['wink-listen', 'wink-listen-word'].map(n => { const h = CSS.highlights.get(n);"
+                " return h && h.size ? [...h].map(r => r.toString()).join('|') : null; }))")
+
+
 def page(title, body=""):
     return f"<!doctype html><meta charset=utf-8><title>{title}</title><body><h1>{title}</h1>{body}".encode()
 
@@ -205,7 +222,9 @@ def clutter(title, strict=False):
             "<script>window.clicks = 0; document.addEventListener('click', () => clicks++, true);"
             "window.accepted = 0; document.querySelector('#accept').onclick = () => accepted++;"
             "const shown = s => getComputedStyle(document.querySelector(s)).display;"
-            "window.early = ['.dialog', '.dim', '#consent', '.ad-slot'].map(shown).join(',');</script>")
+            "window.early = ['.dialog', '.dim', '#consent', '.ad-slot'].map(shown).join(',');"
+            "window.drawnWith = 0; (function frame(n) { requestAnimationFrame(() => {"
+            " if (shown('#consent') !== 'none' && ++drawnWith < 40) frame(n + 1); }); })(0);</script>")
     if strict:
         return (body.replace("<style>", "<style nonce=wink>").replace("<script>", "<script nonce=wink>")
                 .replace("<title>", "<script nonce=wink>window.violations = []; document.addEventListener('securitypolicyviolation', "
@@ -226,6 +245,8 @@ class Site(http.server.BaseHTTPRequestHandler):
     vault = []                   # what /vault was sent: ("tls" or "plain", its Authorization line or None)
     vault_cut = False            # whether the vault's HTTPS is being cut, as somebody on the network path can
     forms = []                   # every form sent: (its path, what it carried)
+    suggested = []               # every search-suggestion question: (the text, its Cookie, User-Agent, Accept-Language, Referer)
+    suggest_hold = threading.Event()  # the question "held" is answered only once this is set
 
     def log_message(self, *args):
         pass
@@ -301,6 +322,93 @@ class Site(http.server.BaseHTTPRequestHandler):
                 f"<div id=pane style='height: 200px; overflow: auto'>{lines}<p>the river bends here</p></div>"
                 "<details id=closed><summary>More</summary><p>Downstream, the river bends north.</p></details>"
                 + gap + "<p>Downstream, <span id=river>the river bends</span> twice.</p>" + gap)))
+        if path == "/silence.wav":  # ten seconds of sound that makes no sound (a page can play it without being heard)
+            rate, seconds = 8000, 10
+            data = bytes([128]) * (rate * seconds)  # 8-bit audio's silence is the middle value
+            header = (b"RIFF" + (36 + len(data)).to_bytes(4, "little") + b"WAVEfmt " + (16).to_bytes(4, "little")
+                      + (1).to_bytes(2, "little") + (1).to_bytes(2, "little") + rate.to_bytes(4, "little")
+                      + rate.to_bytes(4, "little") + (1).to_bytes(2, "little") + (8).to_bytes(2, "little")
+                      + b"data" + len(data).to_bytes(4, "little"))
+            self.send_response(200)
+            self.send_header("Content-Type", "audio/wav")
+            self.send_header("Content-Length", str(len(header) + len(data)))
+            self.end_headers()
+            try:
+                self.wfile.write(header + data)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            return
+        if path == "/autoplay":  # a page that tries to play sound by itself (silence), and a muted video
+            return self.reply(200, page("Autoplay", "<audio id=sound src='/silence.wav' autoplay loop></audio>"
+                                                     "<audio id=asked src='/silence.wav' loop></audio>"
+                                                     "<video id=quiet width=160 height=90 muted autoplay loop playsinline></video>"
+                                                     "<script>window.tried = 'waiting';"
+                                                     " document.querySelector('#asked').play()"
+                                                     ".then(() => window.tried = 'played', e => window.tried = e.name);"
+                                                     " const c = document.createElement('canvas'); c.width = 160; c.height = 90;"
+                                                     " c.getContext('2d').fillRect(0, 0, 160, 90);"
+                                                     " document.querySelector('#quiet').srcObject = c.captureStream(5);</script>"))
+        if path == "/pip-video":  # a page that is all one playing video, to be put in a frame
+            return self.reply(200, page("Video", "<style>body { margin: 0 }</style>"
+                                                 "<video id=v width=320 height=180 playsinline></video>"
+                                                 f"<script>window.started = {PLAYING_STREAMS}</script>"))
+        if path == "/hungry":  # a page that holds on to 320 MB, written to (so that the Mac counts it as the page's)
+            return self.reply(200, page("Hungry page", "<p>Holding on to memory</p><script>window.held = [];"
+                                                       " for (let i = 0; i < 32; i++) {"
+                                                       " const a = new Uint8Array(10 << 20); a.fill(i + 1); held.push(a); }"
+                                                       " window.ready = true</script>"))
+        if path == "/framing":  # a page with another site's frame in it
+            return self.reply(200, page("Framing page", f"<iframe src='http://{TASK_FRAME_HOST}:{WEB_PORT}/page/framed'"
+                                                        " width=300 height=80></iframe>"))
+        if path == "/spinning":  # a page whose worker keeps a processor busy, for 40 s at most
+            return self.reply(200, page("Spinning page", "<p>Spinning</p><script>"
+                                                         "const code = 'const end = Date.now() + 40000; while (Date.now() < end) {}';"
+                                                         " window.worker = new Worker(URL.createObjectURL(new Blob([code])));"
+                                                         " window.ready = true</script>"))
+        if path == "/listen/long":  # sixty short paragraphs of two sentences, for Listen to Page to read on and on
+            said = "".join(f"<p id=p{n}>Paragraph {n} begins here. It ends with word {n}.</p>" for n in range(1, 61))
+            return self.reply(200, ('<!doctype html><html lang="en"><meta charset=utf-8><title>Long listen</title>'
+                                    '<style>body{font:18px/1.6 sans-serif;margin:0 40px}p{margin:0 0 24px}</style>'
+                                    f'<body><main><article><h1>Long listen</h1>{said}</article></main>').encode())
+        if path == "/listen/french":  # a page in French, that says so
+            return self.reply(200, ('<!doctype html><html lang="fr"><meta charset=utf-8><title>Le port</title><body><article>'
+                                    '<h1>Le port</h1><p>Le port se r\u00e9veille avant la ville. Les bateaux attendent la mar\u00e9e,'
+                                    ' et personne sur le quai n\u2019est press\u00e9.</p></article>').encode())
+        if path == "/listen/unmarked":  # a page in German, that doesn't say which language it's in
+            return self.reply(200, ('<!doctype html><meta charset=utf-8><title>Der Hafen</title><body><article><h1>Der Hafen</h1>'
+                                    '<p>Der Hafen erwacht vor der Stadt. Die Boote warten auf die Flut, und niemand am Kai hat es'
+                                    ' eilig, denn das Meer hat seine eigene Zeit.</p></article>').encode())
+        if path == "/listen/marks":  # footnote marks to leave out, words split across elements, a line break, spaces
+            return self.reply(200, ('<!doctype html><html lang="en-GB"><meta charset=utf-8><title>Marks page</title><body><article>'
+                                    '<h1>Marks page</h1><p>The tide turned at noon.<sup>[1]</sup> Gulls <em>circ</em>led the'
+                                    ' <a href="/page/mast">mast</a>.<sup><a href="#n2">2</a></sup></p>'
+                                    '<p>Ropes were coiled<sup>[citation needed]</sup> by hand<br>A new line starts here.</p>'
+                                    '<p>Spaces    and\n   line ends are one space.</p></article>').encode())
+        if path == "/suggest":  # a search engine's suggestions for "?q=", OpenSearch's way; what it was asked, and how, noted down
+            q = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query).get("q", [""])[0]
+            Site.suggested.append((q, self.headers.get("Cookie"), self.headers.get("User-Agent", ""),
+                                   self.headers.get("Accept-Language", ""), self.headers.get("Referer")))
+            try:
+                if q == "held":  # answered only when the test says so
+                    Site.suggest_hold.wait(10)
+                if q == "broken":
+                    return self.reply(200, b"<html>no suggestions here</html>")
+                if q == "fail":
+                    return self.reply(500, b"")
+                if q == "moved":  # sends the asker elsewhere, which it mustn't follow
+                    return self.reply(302, b"", [("Location", "/suggest?q=elsewhere")])
+                if q == "huge":
+                    return self.reply(200, json.dumps([q, [f"huge {n} " + "y" * 100 for n in range(1000)]]).encode(),
+                                      [("Content-Type", "application/x-suggestions+json")])
+                # What was typed, then the same once more in capitals, one that turns its text around, one too long,
+                # one over two lines: none of these is a row; and more than are ever shown.
+                found = [q, f"{q} one", f"{q} ONE".upper(), f"{q} two", f"\u202e{q} turned", "x" * 201, f"{q} three",
+                         f"{q}\nsplit", f"{q} four", f"{q} five"]
+                # (with a cookie, which a question after it mustn't carry)
+                return self.reply(200, json.dumps([q, found]).encode(), [("Content-Type", "application/x-suggestions+json"),
+                                                                        ("Set-Cookie", "asker=tracked; Path=/; Max-Age=3600")])
+            except (BrokenPipeError, ConnectionResetError):
+                return  # the asker gave up on it
         if path == "/echo":  # a page named for the query it was asked with
             query = self.path.split("?", 1)[1] if "?" in self.path else "-"
             return self.reply(200, page("Echo " + query.replace("&", "&amp;").replace("<", "&lt;")))
@@ -457,6 +565,23 @@ class Site(http.server.BaseHTTPRequestHandler):
                                           '<div id=blank style="height:300px"></div>'))
         elif path == "/pixel.png":
             self.reply(200, PIXEL, [("Content-Type", "image/png")])
+        elif path == "/image-words":  # pictures with words in them, drawn as the page loads, and one without
+            self.reply(200, page("Image words",
+                "<p><img id=words width=600 height=200 alt=''></p>"
+                "<p style='background:#234;padding:8px'><img id=glass width=600 height=120 alt=''></p>"
+                "<p style='background:#eed;padding:8px'><img id=ink width=600 height=120 alt=''></p>"
+                "<p><img id=plain src='/pixel.png' width=120 height=80 alt=''></p>"
+                "<script>"
+                "function draw(id, w, h, ground, ink, lines) {"
+                " const c = document.createElement('canvas'); c.width = w; c.height = h; const g = c.getContext('2d');"
+                " if (ground) { g.fillStyle = ground; g.fillRect(0, 0, w, h); }"
+                " g.fillStyle = ink; g.font = 'bold 44px Helvetica, Arial, sans-serif'; g.textBaseline = 'top';"
+                " lines.forEach((line, i) => g.fillText(line, 24, 30 + i * 70));"
+                " document.getElementById(id).src = c.toDataURL('image/png'); }"
+                "draw('words', 600, 200, '#fff', '#111', ['Harbour opens at nine', 'Tickets at the gate']);"
+                "draw('glass', 600, 120, null, '#fff', ['Sea view rooms']);"
+                "draw('ink', 600, 120, null, '#111', ['Fresh fish daily']);"
+                "</script>"))
         elif path == "/files":
             self.reply(200, page("Files", '<a id=tab target=_blank href="/report.txt">report in a new tab</a>'))
         elif path == "/report.txt":
@@ -465,6 +590,16 @@ class Site(http.server.BaseHTTPRequestHandler):
         elif path.startswith("/page/"):
             name = path[len("/page/"):]
             self.reply(200, page(f"Page {name}", '<a id=next href="/page/next">next</a>'))
+        elif path.startswith("/report/"):  # the Privacy Report's: a page asking for "n" of each tracker in "t"
+            name = path[len("/report/"):]
+            query = urllib.parse.parse_qs(self.path.split("?", 1)[1] if "?" in self.path else "")
+            hosts = [host for host in query.get("t", [""])[0].split(",") if host]
+            copies = int(query.get("n", ["1"])[0])
+            asked = "".join(f'<img src="http://{host}/collect?{name}-{at}-{index}" alt="" width=1 height=1>'
+                            for at, host in enumerate(hosts) for index in range(copies))
+            # (And a picture from another website, not a tracker: allowed, and no tracker in the report.)
+            other = f'<img src="http://{REPORT_HOSTS[2]}:{self.server.server_address[1]}/pixel.png" alt="" width=1 height=1>'
+            self.reply(200, page(f"Report {name}", f"<p>A page of {name}.</p>{asked}{other}"))
         elif path.startswith("/busy/"):  # a page that leaves what sites leave: a cookie, storage, a script worth compiling once
             name = path[len("/busy/"):]
             self.reply(200, f"<!doctype html><meta charset=utf-8><title>Busy {name}</title><link rel=icon href=/pixel.png>"
@@ -496,6 +631,89 @@ class Site(http.server.BaseHTTPRequestHandler):
             self.reply(200, page("Tides, at length", "<p>Twice a day the sea comes in.</p>"))
         elif path.startswith("/later/"):
             self.reply(200, page(f"Later {path[len('/later/'):]}"))
+        elif path.startswith("/tr/"):  # Translate Page's pages: in Spanish, French and English, and Spanish that says it's English
+            name = path[len("/tr/"):]
+            pages = {
+                "es": ("es", "Página española",
+                       "<h1 id=heading>El gato duerme en el sofá</h1>"
+                       "<p id=one>El gato duerme en el sofá de la sala mientras llueve afuera.</p>"
+                       "<p id=two>Ayer leí <a id=book href=/tr/libro>el libro</a> que me <b id=bold>recomendaste</b> la semana pasada.</p>"
+                       "<p id=run>Ejecuta <code id=cmd>npm install</code> y luego reinicia el servidor.</p>"
+                       "<p id=keep translate=no>Bienvenidos a la casa de Juan</p>"
+                       "<p id=note class=notranslate>Hasta luego, amigos míos</p>"
+                       "<textarea id=field>Hola, ¿cómo estás?</textarea>"
+                       "<ul id=list><li>Manzanas rojas y peras verdes</li><li>Leche fresca del mercado</li></ul>"
+                       "<p id=count>Tengo 3 hermanos.</p>"
+                       "<script>window.later = () => { const p = document.createElement('p'); p.id = 'later';\n"
+                       "  p.textContent = 'La biblioteca abre a las nueve de la mañana.'; document.body.append(p); };\n"
+                       "window.change = () => { document.getElementById('one').firstChild.data = 'El perro come en la cocina.'; };</script>"),
+                "es2": ("es", "Segunda página", "<p id=one>Los niños juegan en el parque todos los domingos por la tarde.</p>"),
+                "libro": ("es", "El libro", "<p id=one>Este libro cuenta la historia de una familia que vive junto al mar.</p>"),
+                "fr": ("fr", "Page française", "<p id=one>Le chat dort sur le canapé du salon pendant qu'il pleut dehors.</p>"),
+                "en": ("en", "English page", "<p id=one>The quick brown fox jumps over the lazy dog by the river bank.</p>"),
+                "mislabeled": ("en", "Mislabeled", "<p id=one>Los niños juegan en el parque todos los domingos por la tarde, "
+                                                   "y sus padres leen el periódico en un banco cercano.</p>"),
+                # An encyclopedia's way with references: brackets in their own spans, right after a word in italics.
+                "ref": ("es", "Referencias",
+                        "<p id=lead><b id=name>El gato doméstico</b> (<i><b id=sci>Felis catus</b></i>),"
+                        "<sup id=r1><a href=#n1><span>[</span>1<span>]</span></a></sup>"
+                        "<sup id=r2><a href=#n2><span>[</span>2<span>]</span></a></sup> llamado comúnmente gato, "
+                        "y de forma coloquial minino, es un mamífero carnívoro de la familia Felidae.</p>"),
+                # Links side by side, a space apart: the space is part of what's read.
+                "pair": ("es", "Pares", "<p id=pair>Lo describió el naturalista <a id=first href=#c>Carlos</a> <a id=last href=#l>Linneo</a> "
+                                        "en 1758.</p>"),
+                # A site's menu above its text, two long paragraphs and a short one, a button VoiceOver reads a label
+                # for, and far below, a line and another such button; `order` lists what changed, in turn.
+                "order": ("es", "Orden",
+                          "<nav><ul><li id=m1>Portada</li><li id=m2>Comunidad</li><li id=m3>Cambios recientes</li>"
+                          "<li id=m4>Página aleatoria</li><li id=m5>Ayuda</li><li id=m6>Donaciones</li></ul></nav>"
+                          "<main><button id=b1 aria-label='Cerrar el menú'>×</button><p id=long>" + " ".join(TRANSLATE_LONG)
+                          + "</p><p id=next>" + " ".join(TRANSLATE_LONG[:8]) + "</p><p id=short>El sol sale por el este.</p>"
+                          "<div style='height: 3000px'></div><p id=far>Esta frase está muy abajo en la página.</p>"
+                          "<button id=b2 aria-label='Volver arriba'>↑</button></main>"
+                          "<script>window.order = []; new MutationObserver(records => { for (const r of records) {\n"
+                          "  const el = r.type == 'attributes' ? r.target : r.target.parentElement;\n"
+                          "  if (el && el.id && !order.includes(el.id)) order.push(el.id); }\n"
+                          "}).observe(document.body, { subtree: true, characterData: true, attributes: true, attributeFilter: ['aria-label'] });"
+                          "</script>"),
+                # A news site's page: a menu of one-word labels, a search form, words in attributes (shown, and read
+                # out), a box to type in, and what its script adds later (a style, a script, typing, a field).
+                "labels": ("es", "Noticias del día",
+                           "<header><nav><ul><li id=m1><a href=#p>Portada</a></li><li id=m2><a href=#c>Comunidad</a></li>"
+                           "<li id=m3><a href=#a>Ayuda</a></li></ul></nav></header>"
+                           "<main><h1 id=headline>El gobierno anunció un plan nuevo para las ciudades</h1>"
+                           "<form id=find onsubmit='return false'><input id=search placeholder='Buscar en el sitio'> "
+                           "<input id=go type=submit value=Buscar> <input id=named type=submit name=accion value=Enviar> "
+                           "<input id=clear type=reset value='Borrar todo'></form>"
+                           "<p><img id=pic src=/pixel.png alt='Un gato negro durmiendo en una silla'> "
+                           "<a id=share href=#s title='Compartir en las redes sociales' aria-label='Compartir este artículo'>↗</a> "
+                           "<button id=close aria-label='Cerrar la ventana'>×</button> "
+                           "<abbr id=org title='Organización de las Naciones Unidas'>ONU</abbr> "
+                           "<span id=own translate=no title='El nombre de la casa'>Casa Rosada</span></p>"
+                           "<p><a id=edit href=#e>Editar</a></p>"
+                           "<p id=langs><a href=#es>ES</a> | <a href=#en>EN</a> | <a href=#de>DE</a></p>"
+                           "<p id=quote>Como dicen en Alemania, la <i id=word lang=de>Gemütlichkeit</i> es muy importante en invierno.</p>"
+                           "<ul id=others><li><a lang=fr hreflang=fr href=#f>Français</a></li><li><a lang=de hreflang=de href=#d>Deutsch</a></li></ul>"
+                           "<div id=editor contenteditable=true><p id=draft>Escribe aquí tu comentario sobre la noticia.</p></div>"
+                           "<style title='Estilo de la página'>#headline { color: rgb(1, 2, 3) }</style></main>"
+                           "<script>window.late = () => {\n"
+                           "  const s = document.createElement('style'); s.id = 'late-style';\n"
+                           "  s.textContent = '/* La nota en rojo, por favor */ #own { color: rgb(200, 0, 0) }'; document.head.append(s);\n"
+                           "  const c = document.createElement('script'); c.id = 'late-script';\n"
+                           "  c.textContent = '/* Cuenta las veces que se ejecuta */ window.ran = (window.ran || 0) + 1;';\n"
+                           "  document.body.append(c);\n"
+                           "  document.getElementById('draft').firstChild.data = 'Hola, escribo esto ahora mismo en la caja.';\n"
+                           "  const q = document.createElement('p'); q.id = 'typed'; q.textContent = 'Y una línea nueva que acabo de escribir.';\n"
+                           "  document.getElementById('editor').append(q);\n"
+                           "  const f = document.createElement('input'); f.id = 'late-field'; f.placeholder = 'Tu correo electrónico';\n"
+                           "  document.getElementById('find').append(f); };\n"
+                           "window.relabel = () => { document.getElementById('search').placeholder = 'Buscar recetas de cocina'; };</script>"),
+                # The same label in a dozen places, and in a tooltip.
+                "repeat": ("es", "Repetidos", "<h1 id=top>Las noticias de hoy en la ciudad</h1>"
+                           + "<p class=more>Leer más</p>" * 12 + "<button id=more title='Leer más'>×</button>"),
+            }
+            lang, title, body = pages.get(name, ("en", f"Translate {name}", ""))
+            self.reply(200, f"<!doctype html><html lang={lang}><meta charset=utf-8><title>{title}</title><body>{body}".encode())
         elif path.startswith("/hv/"):  # the History view's pages, with an icon; two titles with what a search must take as it is
             name = path[len("/hv/"):]
             title = {"cotton": "100% Cotton", "snake": "snake_case notes"}.get(name, f"History {name}")
@@ -563,6 +781,32 @@ def serve(handler, certificate=None):
     return server
 
 
+def trusted_signed():
+    """A certificate for TRUSTED_HOST signed by a test authority, as a real site's is (the server sends both), and
+    the base64 SHA-256 of the authority's key, which the test copy is told to trust (WINK_DEBUG_TRUSTED_KEYS): a
+    stand-in for a site whose certificate checks out. The Mac's own trust settings are never touched."""
+    def run(*words, given=None):
+        return subprocess.run(list(words), input=given, check=True, capture_output=True).stdout
+    authority, authority_key = os.path.join(WORK, "authority.pem"), os.path.join(WORK, "authority-key.pem")
+    run("openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", authority_key, "-out", authority,
+        "-days", "2", "-subj", "/CN=Wink Test Authority/O=Wink Tests",
+        "-addext", "basicConstraints=critical,CA:TRUE", "-addext", "keyUsage=critical,keyCertSign,cRLSign")
+    key, request = os.path.join(WORK, "trusted-key.pem"), os.path.join(WORK, "trusted.csr")
+    run("openssl", "req", "-newkey", "rsa:2048", "-nodes", "-keyout", key, "-out", request,
+        "-subj", "/CN=Wink Trusted Server/O=Wink Tests")
+    extensions = os.path.join(WORK, "trusted.ext")
+    with open(extensions, "w") as f:
+        f.write(f"subjectAltName=DNS:{TRUSTED_HOST}\nbasicConstraints=CA:FALSE\nextendedKeyUsage=serverAuth\n")
+    own = run("openssl", "x509", "-req", "-in", request, "-CA", authority, "-CAkey", authority_key, "-set_serial", "2",
+              "-days", "2", "-extfile", extensions)
+    chain = os.path.join(WORK, "trusted-chain.pem")
+    with open(chain, "wb") as f, open(authority, "rb") as signer:
+        f.write(own + signer.read())
+    public = run("openssl", "x509", "-in", authority, "-pubkey", "-noout")
+    spki = run("openssl", "pkey", "-pubin", "-outform", "der", given=public)
+    return (chain, key), base64.b64encode(hashlib.sha256(spki).digest()).decode()
+
+
 def self_signed():
     """A certificate for localhost that no authority signed."""
     key, cert = os.path.join(WORK, "key.pem"), os.path.join(WORK, "cert.pem")
@@ -584,6 +828,9 @@ PLAIN_HOST = "wink-plain-test.example"
 SILENT_HOST = "wink-silent-test.example"
 UNSIGNED_HOST = "wink-unsigned-test.example"
 SECURE_HOST = "wink-secure-test.example"
+# A site whose certificate checks out: its own server, with a certificate whose key the test copy trusts.
+TRUSTED_HOST = "wink-trusted-test.example"
+TRUSTED_KEYS = ""  # (main fills it in, before the test copy starts)
 MISSING_HOST = "wink-missing-test.example"
 # Two more sites, for a page that holds a frame from one which points at the other.
 FRAME_HOST = "wink-frame-test.example"
@@ -596,7 +843,33 @@ TRACE_HOSTS = ("wink-trace-one.test", "wink-trace-two.example")
 # Clear Browsing Data for a time: a site used only before it, one first used in it, one used in both.
 BEFORE_HOST, DURING_HOST, BOTH_HOST = "wink-before-test.test", "wink-during-test.test", "wink-both-test.test"
 NAP_HOST, NAP_WORKER_HOST = "wink-nap-test.test", "wink-nap-worker.test"  # sites of the sleeping tabs' own
+# Translate Page's long paragraph: some seconds of the framework's work, for a short one beside it to finish first.
+TRANSLATE_LONG = (
+    "El pueblo se encuentra en un valle rodeado de montañas cubiertas de pinos.",
+    "Cada mañana los pescadores salen al lago antes de que amanezca.",
+    "La plaza mayor tiene una fuente de piedra que construyeron hace tres siglos.",
+    "Los sábados se celebra un mercado donde se venden frutas, quesos y pan recién hecho.",
+    "En invierno la nieve cierra a menudo el único camino que lleva a la ciudad.",
+    "La escuela tiene solo dos aulas, pero los niños aprenden a tocar la guitarra.",
+    "Durante las fiestas de agosto todo el pueblo baila hasta muy tarde en la calle.",
+    "El museo guarda herramientas antiguas que usaban los agricultores de la región.",
+    "Muchos turistas vienen en primavera para caminar por los senderos del bosque.",
+    "La panadería abre a las seis y su pan de centeno es famoso en toda la comarca.",
+    "Junto al río hay un molino viejo que todavía funciona los días de fiesta.",
+    "Los ancianos se sientan en los bancos de la plaza para hablar del tiempo.",
+    "La iglesia tiene un campanario desde el que se ve todo el valle.",
+    "En otoño las hojas de los castaños cubren los caminos de color dorado.",
+    "El médico visita el pueblo dos veces por semana y atiende en el ayuntamiento.",
+    "Por la noche el cielo está tan oscuro que se pueden ver miles de estrellas.",
+    "Algunas familias todavía hacen queso con la leche de sus propias cabras.",
+    "El autobús pasa una vez al día y siempre llega con algunos minutos de retraso.",
+)
 HISTORY_HOSTS = ("wink-history-one.test", "wink-history-two.test")  # the History view's (the first has a subdomain too)
+OFTEN_HOSTS = ("wink-often-one.test", "wink-often-two.test", "wink-often-once.test", "wink-often-old.test")  # sites visited often
+TASK_FRAME_HOST = "wink-task-frame.test"  # a site whose frame the Task Manager names
+REPORT_HOSTS = ("wink-report-one.test", "wink-report-two.test", "wink-report-plain.test", "wink-report-hidden.test",
+                "wink-report-off.test", "wink-report-burst.test")  # the Privacy Report's websites
+REPORT_TRACKERS = ("google-analytics.com", "googletagmanager.com", "scorecardresearch.com")  # on Wink's block list
 RULES = [f"MAP {STRICT_HOST} 127.0.0.1"]  # main adds the rest once the servers have their ports
 WEB_PORT = 0
 DOOR = None
@@ -688,7 +961,7 @@ class Wink:
         self.launches = getattr(self, "launches", 0) + 1
         env = dict(os.environ, WINK_HOME=os.path.join(WORK, "home"), WINK_DEBUG_DIR=DEBUG, WINK_DEBUG_HEADLESS="1",
                    WINK_MCP_SOCKET="mcp.sock", WINK_DEBUG_DOWNLOADS=DOWNLOADS,
-                   WINK_DEBUG_RESOLVER_RULES=", ".join(RULES),
+                   WINK_DEBUG_RESOLVER_RULES=", ".join(RULES), WINK_DEBUG_TRUSTED_KEYS=TRUSTED_KEYS,
                    WINK_DEBUG_LANGUAGES="en-US,fr-FR,de-DE")  # the same on every Mac, whatever its own
         env.pop("WINK_HEADLESS", None)
         pid = os.path.join(DEBUG, "pid")
@@ -1662,8 +1935,9 @@ def menus(wink, web, secure):
     local = menu("#local")
     check("a link the page may not follow can only be copied", local == ["Copy Link"] + selected("local") + closing, local)
     image = menu("#image")
-    check("a picture: open, save, copy, share", image == ["Open Image in New Tab", "Save Image to Downloads", "Copy Image",
-                                                          "Copy Image Address", "Share Image…"] + closing, image)
+    check("a picture: open, save, copy it or its words, share", image == [
+        "Open Image in New Tab", "Save Image to Downloads", "Copy Image", "Copy Text from Image", "Copy Image Address",
+        "Share Image…"] + closing, image)
     video = menu("#video")
     check("a video: open, download, copy its address", video == ["Open Video in New Tab", "Download Video",
                                                                  "Copy Video Address"] + closing, video)
@@ -2989,7 +3263,7 @@ def dialogs(wink, web, secure):
 def crashed(wink, web, secure):
     """A page whose process dies says so and comes back with Reload; one stuck in a script can still be left or closed."""
     def fallen(state):  # the pages marked as crashed
-        return (lines(window(state), "page questions") or [""])[0].split(" crashed=", 1)[-1]
+        return (lines(window(state), "page questions") or [""])[0].split(" crashed=", 1)[-1].split(" ended=", 1)[0]
 
     wink.run(f"open http://{THIRD_HOST}:{WEB_PORT}/page/steady")
     wink.wait("(a page)", lambda s: active(s) == "Page steady" and "loading=false" in front(s))
@@ -3029,7 +3303,7 @@ def stuck(wink, web, secure):
         return (lines(window(state), "prompt ") or [""])[0]
 
     def fallen(state):  # the pages marked as crashed
-        return (lines(window(state), "page questions") or [""])[0].split(" crashed=", 1)[-1]
+        return (lines(window(state), "page questions") or [""])[0].split(" crashed=", 1)[-1].split(" ended=", 1)[0]
 
     def stick(title):  # the page in front starts a script that never ends
         wink.evaluate(f"setTimeout(() => {{ document.title = '{title}'; for (;;) {{}} }}, 30); 1")
@@ -5672,6 +5946,16 @@ def session_history(wink, web, secure):
             return {}
         return {url.replace(web, ""): n for url, n in rows if url.startswith(web + "/page/h")}
 
+    def visited(path):  # how often the history says that page (of this site, or an address) was visited, after a moment
+        time.sleep(1)
+        try:
+            with sqlite3.connect(f"file:{os.path.join(WORK, 'home', 'state', 'history.sqlite')}?mode=ro", uri=True) as db:
+                row = db.execute("SELECT visit_count FROM visits WHERE url = ?",
+                                 (path if path.startswith("http") else web + path,)).fetchone()
+        except sqlite3.Error:
+            return None
+        return row[0] if row else 0
+
     def saved():
         with open(saved_at) as f:
             return f.read()
@@ -5712,6 +5996,11 @@ def session_history(wink, web, secure):
     go(f"navigate {web}/page/m3", "Page m3")
     go("back", "Page m2")
     go("back", "Page m1")
+    go(f"open {web}/page/h9", "Page h9")  # and a tab with one page: no list to keep
+    lone = f"http://{PLAIN_HOST}/page/h8"  # and one on a site with no HTTPS: Wink's try at it fails outright
+    wink.run(f"open {lone}")
+    wink.wait("(a tab with one page, loaded as written after its HTTPS failed)", loaded("Page h8"), timeout=12)
+    check("(visited once)", visited(lone) == 1, visited(lone))
     go("select-title Page h2", "Page h2")
     # And a private window's pages, which are never kept.
     windows = count(wink.state())
@@ -5745,7 +6034,14 @@ def session_history(wink, web, secure):
     wink.run("history-pick back 1")
     state = wink.wait("picking a page further back in the list goes straight there", loaded("Page h1"))
     check("(that one: the first)", " back=false forward=true " in front(state), front(state)[-120:])
-    check("none of it counts as a visit", eventually(lambda: visits() == first), (first, visits()))
+    go("select-title Page h9", "Page h9")  # (the tab with one page loads as it's shown)
+    wink.run("select-title Page h8")  # (tried over HTTPS first again, a new session knowing nothing of the site)
+    wink.wait("(the one on a site with no HTTPS)", loaded("Page h8"), timeout=12)
+    go("select-title Page h1", "Page h1")
+    time.sleep(1)
+    check("none of it counts as a visit, nor the page of the tab that had one only", eventually(lambda: visits() == first),
+          (first, visits()))
+    check("nor Wink's second try at it, after a try at HTTPS that failed", visited(lone) == 1, visited(lone))
     check("the list kept names each page by its own address",
           eventually(lambda: kept("Page h1") == (["/page/h1", "/page/h2", "/page/h3", "/page/h4"], 0)), kept("Page h1"))
     text = saved()
@@ -5796,6 +6092,14 @@ def session_history(wink, web, secure):
     check("a duplicate has the same list", " back=false forward=true " in front(state)
           and listed("forward") == ["Page r2 | /page/r2", "Page r3 | /page/r3"], (front(state)[-160:], listed("forward")))
     go("forward", "Page r2")
+    go(f"open {web}/page/r9", "Page r9")  # a tab with one page only
+    wink.run("close")
+    wink.wait("(closed too)", lambda s: "Page r9" not in titles(s))
+    go("reopen", "Page r9")
+    wink.run("tab-menu Page r9 | Duplicate")
+    wink.wait("(its duplicate)", lambda s: titles(s).count("Page r9") == 2 and "loading=false" in front(s))
+    check("a tab with one page, reopened or duplicated, is no new visit either (as with a list)", visited("/page/r9") == 1,
+          visited("/page/r9"))
 
     # Put to sleep without its page (its process holds another tab's page too, so it isn't ended): the list is kept.
     go(f"open {web}/page/s1", "Page s1")
@@ -5808,6 +6112,14 @@ def session_history(wink, web, secure):
     go("select-title Page s2", "Page s2")
     state = go("back", "Page s1")
     check("comes back with its list", " back=false forward=true " in front(state), front(state)[-120:])
+    go(f"open {web}/page/s9", "Page s9")  # and one with one page
+    open_from("s9-child")
+    wink.run("sleep-now Page s9")
+    wink.wait("(a tab with one page put to sleep without it)", has("Page s9", "asleep=true"))
+    check("(its page gone too)", "tab Page s9 browser=-1 " in wink.output("processes", "processes.txt"),
+          wink.output("processes", "processes.txt")[:300])
+    go("select-title Page s9", "Page s9")
+    check("woken, its page is no new visit", visited("/page/s9") == 1, visited("/page/s9"))
 
     # Clear Browsing Data for a time: the pages visited in it leave every list, but each tab's own page.
     go(f"open {web}/page/v1", "Page v1")
@@ -6268,6 +6580,344 @@ def reduce_motion(wink, web, secure):
             run_agent(*found)
     finally:
         wink.run("reduce-motion system")
+        wink.run(f"window {before}", "close-window")
+        wink.wait("(this section's window closed, and only it)", lambda s: count(s) == before)
+
+
+@section
+def site_info(wink, web, secure):
+    """The lock at the start of the address shows the site's information, as in Safari and Chrome: whether the
+    connection is encrypted, whom the site's certificate was issued to and by, and the certificate itself."""
+    shape = re.compile(r"site info target=(?P<target>-|\d+,\d+ width=\d+) shown=(?P<shown>\w+) kind=(?P<kind>\S+) "
+                       r"to=(?P<to>.*?) by=(?P<by>.*?) until=(?P<until>\S+) chain=(?P<chain>\d+) "
+                       r"certificate=(?P<certificate>.*?) problem=(?P<problem>.*)$")
+
+    def info(state):
+        found = lines(window(state), "site info target=")
+        match = shape.search(found[0]) if found else None
+        return match.groupdict() if match else {}
+
+    def spot(state):
+        target = info(state).get("target", "-")
+        return None if target == "-" else [int(v) for v in target.split(" ")[0].split(",")]
+
+    def width(state):
+        return int(info(state)["target"].split("width=")[1])
+
+    def count(state):
+        return state.count("browser window:")
+
+    def editing(state):
+        return "address editing=true" in address(state)
+
+    def visit(url, label, test):
+        wink.run(f"navigate {url}")
+        return wink.wait(label, lambda s: test(s) and "loading=false" in front(s), timeout=20)
+
+    def press_lock(label):
+        at = spot(wink.state())
+        wink.run(f"click {at[0]} {at[1]}")
+        return wink.wait(label, lambda s: info(s).get("shown") == "true", timeout=5)
+
+    def orange(state):
+        """Where orange is drawn on the lock's line near it, in the window's points: the sign and the words "Not
+        secure" before a plain page's address. (left, right, how many pixels)"""
+        for name in os.listdir(DEBUG):
+            if name.startswith("window-") and name.endswith(".png"):
+                os.remove(os.path.join(DEBUG, name))
+        wink.output("snapshot", "snapshot-done", timeout=30)
+        names = sorted((name for name in os.listdir(DEBUG) if name.startswith("window-") and name.endswith(".png")),
+                       key=lambda name: int(name[7:-4]))
+        with open(os.path.join(DEBUG, names[-1]), "rb") as f:
+            rows = pixels(f.read())
+        size = re.search(r"frame=\{\{[-\d.]+, [-\d.]+\}, \{([\d.]+), [\d.]+\}\}", window(state).splitlines()[0])
+        scale = len(rows[0]) / float(size.group(1))
+        x, y = spot(state)
+        near = range(max(0, int((x - 150) * scale)), min(len(rows[0]), int((x + 150) * scale)))
+        found = [i for row in rows[int((y - 8) * scale):int((y + 8) * scale)] for i in near
+                 if row[i][0] > 200 and 90 < row[i][1] < 190 and row[i][2] < 90]
+        return (min(found) / scale, max(found) / scale, len(found)) if found else (0, 0, 0)
+
+    before = count(wink.state())
+    wink.run(f"new-window http://{PLAIN_HOST}/page/one")
+    wink.wait("(a window of this section's own, on a plain page)",
+              lambda s: count(s) == before + 1 and active(s) == "Page one" and "loading=false" in front(s))
+    try:
+        # Wherever the tabs are: a click on the lock shows the information (and never edits), a second puts it
+        # away, and a click on the rest of the address edits it, as ever.
+        for placement in ("left", "top"):
+            wink.run(f"tabs {placement}")
+            wink.wait(f"(the tabs {placement})", lambda s: f" tabs={placement}" in s and spot(s) is not None)
+            time.sleep(0.3)  # (laid out)
+            state = wink.state()
+            (left, right, seen), (x, _), wide = orange(state), spot(state), width(state)
+            check(f"({placement}) the lock's target lies over the sign and the words \"Not secure\" as drawn",
+                  seen >= 30 and x - wide / 2 - 1 <= left and right <= x + wide / 2 + 1, (left, right, seen, x, wide))
+            state = press_lock(f"({placement}) a click on the lock shows the site's information")
+            check(f"({placement}) ...and doesn't edit the address", not editing(state), address(state))
+            at, wide = spot(state), width(state)
+            wink.run(f"click {at[0]} {at[1]}")
+            wink.wait(f"({placement}) a second click puts it away", lambda s: info(s).get("shown") == "false", timeout=5)
+            wink.run(f"click {at[0] + wide // 2 + 30} {at[1]}")
+            state = wink.wait(f"({placement}) a click on the rest of the address edits it, as ever", editing, timeout=5)
+            check(f"({placement}) ...and while it's edited, the lock is out of the way", spot(state) is None, info(state))
+            wink.run("address-key escape")
+            wink.wait("(editing over)", lambda s: not editing(s) and spot(s) is not None)
+        wink.run("tabs left")
+        wink.wait("(the tabs at the side again)", lambda s: " tabs=left" in s and spot(s) is not None)
+
+        site = info(wink.state())
+        check("a plain page: not secure, and no certificate", (site["kind"], site["to"], site["chain"]) == ("plain", "-", "0"),
+              site)
+        check("...the lock's target takes in the words \"Not secure\" too", width(wink.state()) > 60, site)
+        listed = wink.output("ax", "ax.txt").splitlines()
+        check("VoiceOver finds the lock: a button named Site Information that says the site's standing",
+              any(line.startswith('button "Site Information" value="Not secure"') for line in listed),
+              [line for line in listed if "Site" in line])
+        answer = wink.output("ax-do Site Information | press", "axdo.txt")
+        wink.wait("...and VoiceOver's press shows the information",
+                  lambda s: answer == "done=true" and info(s).get("shown") == "true", timeout=5)
+        wink.run("site-info close")
+        wink.wait("(put away)", lambda s: info(s).get("shown") == "false")
+        drawn = os.path.join(DEBUG, "site-info.png")
+        if os.path.exists(drawn):
+            os.remove(drawn)
+        wink.run("render site-info")
+        check("the information draws", eventually(lambda: os.path.exists(drawn) and os.path.getsize(drawn) > 2000), drawn)
+
+        visit(f"{web}/page/two", "(a page from this Mac)", lambda s: active(s) == "Page two")
+        check("a page from a server on this Mac is a local site", info(wink.state())["kind"] == "local", info(wink.state()))
+
+        # A certificate nobody signed, made for another name: the page stopped, then passed by choice.
+        problem = "was made for another site and isn't signed by an authority Wink trusts"
+        state = visit(f"https://{UNSIGNED_HOST}/page/secret", "(a certificate nobody signed stops the page)",
+                      lambda s: "failure=-202" in front(s))
+        site = info(state)
+        check("a page stopped for its certificate says so, and why", (site["kind"], site["problem"]) == ("stopped", problem),
+              site)
+        check("...with the certificate's names", (site["to"], site["by"], site["chain"])
+              == ("Wink Test Server · Wink Tests", "Wink Test Server · Wink Tests", "1"), site)
+        wink.run("certificate-visit")
+        state = wink.wait("(visited anyway)", lambda s: active(s) == "Page secret" and "failure=none" in front(s))
+        site = info(state)
+        check("a page visited past its certificate's problem: not secure, and why",
+              (site["kind"], site["problem"]) == ("passed", problem), site)
+        press_lock("(its information up)")
+        wink.run("site-info certificate")
+        wink.wait("Show Certificate hands the certificate to the Mac's viewer, and the information gives way",
+                  lambda s: info(s).get("certificate") == "1 Wink Test Server" and info(s).get("shown") == "false", timeout=5)
+
+        # A site whose certificate checks out.
+        state = visit(f"https://{TRUSTED_HOST}/page/one", "(a site with a good certificate)",
+                      lambda s: active(s) == "Page one")
+        site = info(state)
+        check("a site with a good certificate: the connection is secure", (site["kind"], site["problem"]) == ("secure", "-"),
+              site)
+        check("...issued to whom, by whom, until when, and the authority's own certificate after the site's",
+              site["to"] == "Wink Trusted Server · Wink Tests" and site["by"] == "Wink Test Authority · Wink Tests"
+              and site["until"][:4].isdigit() and site["chain"] == "2", site)
+        check("...and only the lock to click (no words)", 0 < width(state) < 30, site)
+        press_lock("(its information up)")
+        wink.run("site-info certificate")
+        wink.wait("Show Certificate hands over the whole chain, the site's own first",
+                  lambda s: info(s).get("certificate") == "2 Wink Trusted Server" and info(s).get("shown") == "false",
+                  timeout=5)
+
+        # The information is about one page: another page, or another tab in front, puts it away.
+        press_lock("(up again)")
+        visit(f"https://{TRUSTED_HOST}/page/two", "another page puts it away",
+              lambda s: active(s) == "Page two" and info(s).get("shown") == "false")
+        press_lock("(and up again)")
+        wink.run(f"open {web}/page/three")
+        wink.wait("another tab in front puts it away",
+                  lambda s: active(s) == "Page three" and info(s).get("shown") == "false")
+        # A search shows its words, and a click on them edits the search: there's no lock.
+        visit("https://duckduckgo.com/?q=harbour+tides", "(a search)", lambda s: "duckduckgo.com" in front(s))
+        check("a search has no lock to click", spot(wink.state()) is None, info(wink.state()))
+    finally:
+        wink.run("tabs left")
+        wink.run(f"window {before}", "close-window")
+        wink.wait("(this section's window closed, and only it)", lambda s: count(s) == before)
+
+
+@section
+def image_text(wink, web, secure):
+    """Copy Text from Image, a picture's right-click menu, as Live Text in Safari: the Mac reads the words in the
+    picture, on the Mac (nothing is sent anywhere), and they're copied, a line of the picture a line of text."""
+    def count(state):
+        return state.count("browser window:")
+
+    def notice(state):
+        found = lines(window(state), "zoom chip=")
+        return found[0].split(" notice=", 1)[1].split(" kept=", 1)[0] if found else "?"
+
+    def board():
+        answer = wink.output("copied", "copied.txt")
+        return answer.split(" types=", 1)[0].removeprefix("text=")
+
+    def drawn(ids):
+        return wink.evaluate("[" + ",".join(f"document.getElementById('{i}')" for i in ids) + "]"
+                             ".every(i => i.complete && i.naturalWidth > 0)") in ("ok 1", "ok true")
+
+    before = count(wink.state())
+    wink.run(f"new-window {web}/image-words")
+    wink.wait("(a window of this section's own, its pictures drawn)",
+              lambda s: count(s) == before + 1 and active(s) == "Image words" and "loading=false" in front(s)
+              and drawn(["words", "glass", "ink", "plain"]))
+    try:
+        image = wink.output("context-menu #words", "menu.txt").splitlines()
+        check("a picture's menu offers its words, after Copy Image", image[2:4] == ["Copy Image", "Copy Text from Image"], image)
+        wink.run("context-menu #words | Copy Text from Image")
+        state = wink.wait("the words are read and copied, and Wink says so",
+                          lambda s: notice(s) == "Copied the text from the image", timeout=20)
+        words = board()
+        check("...a line of the picture a line of text, top to bottom",
+              words.lower().split("\n") == ["harbour opens at nine", "tickets at the gate"], words)
+
+        wink.wait("(the notice gone)", lambda s: notice(s) == "-", timeout=5)
+        wink.run("context-menu #glass | Copy Text from Image")
+        wink.wait("light words on a see-through picture are read too",
+                  lambda s: notice(s) == "Copied the text from the image" and board().lower() == "sea view rooms", timeout=20)
+
+        wink.wait("(the notice gone)", lambda s: notice(s) == "-", timeout=5)
+        wink.run("context-menu #ink | Copy Text from Image")
+        wink.wait("...and dark words on one, made for a light page",
+                  lambda s: notice(s) == "Copied the text from the image" and board().lower() == "fresh fish daily", timeout=20)
+
+        wink.wait("(the notice gone)", lambda s: notice(s) == "-", timeout=5)
+        wink.run("context-menu #plain | Copy Text from Image")
+        wink.wait("a picture without words: Wink says there are none", lambda s: notice(s) == "No text found in the image",
+                  timeout=20)
+        check("...and leaves what was copied as it was", board().lower() == "fresh fish daily", board())
+    finally:
+        wink.run(f"window {before}", "close-window")
+        wink.wait("(this section's window closed, and only it)", lambda s: count(s) == before)
+
+
+@section
+def display_options(wink, web, secure):
+    """The Mac's Increase Contrast, Reduce Transparency and Differentiate Without Colour (System Settings ›
+    Accessibility › Display), as Apple's apps follow them: Wink's faint lines and fills grow firm and the tab in front
+    is outlined, and what Wink says by colour it also says by shape; a page is told of them, as in Safari
+    (`prefers-contrast`, `prefers-reduced-transparency`). (A test never changes the Mac's settings: the driver stands
+    in for them where Wink and the engine both read them.)"""
+    def count(state):
+        return state.count("browser window:")
+
+    def display(state):
+        return (lines(state, "display contrast=") or ["?"])[0]
+
+    def media():
+        answer = wink.evaluate("[matchMedia('(prefers-contrast: more)').matches,"
+                               " matchMedia('(prefers-reduced-transparency: reduce)').matches].join(' ')")
+        return answer.removeprefix("ok ")
+
+    def picture():
+        """This section's window as drawn (the newest window's picture)."""
+        for name in os.listdir(DEBUG):
+            if name.startswith("window-") and name.endswith(".png"):
+                os.remove(os.path.join(DEBUG, name))
+        wink.output("snapshot", "snapshot-done", timeout=30)
+        names = sorted((name for name in os.listdir(DEBUG) if name.startswith("window-") and name.endswith(".png")),
+                       key=lambda name: int(name[7:-4]))
+        with open(os.path.join(DEBUG, names[-1]), "rb") as f:
+            return pixels(f.read())
+
+    def changed(a, b):
+        """Where two pictures differ: the separate shapes there, largest first, as (pixels, width, height)."""
+        spots = {(x, y) for y, (one, two) in enumerate(zip(a, b)) for x, (p, q) in enumerate(zip(one, two))
+                 if p != q and max(abs(p[0] - q[0]), abs(p[1] - q[1]), abs(p[2] - q[2])) > 24}
+        shapes = []
+        while spots:
+            todo, found = [spots.pop()], []
+            while todo:
+                x, y = todo.pop()
+                found.append((x, y))
+                for near in ((x + dx, y + dy) for dx in (-1, 0, 1) for dy in (-1, 0, 1)):
+                    if near in spots:
+                        spots.remove(near)
+                        todo.append(near)
+            xs, ys = [x for x, _ in found], [y for _, y in found]
+            shapes.append((len(found), max(xs) - min(xs) + 1, max(ys) - min(ys) + 1))
+        return sorted(shapes, reverse=True)
+
+    def button(state):
+        found = lines(window(state), "translate button=")
+        return found[0].split("translate button=", 1)[1] if found else "?"
+
+    def offer(state):
+        return button(state).split(" tab=", 1)[1].split(" keeps=", 1)[0] if " tab=" in button(state) else "?"
+
+    before = count(wink.state())
+    wink.run(f"new-window {web}/page/one")
+    wink.wait("(a window of this section's own)",
+              lambda s: count(s) == before + 1 and active(s) == "Page one" and "loading=false" in front(s))
+    try:
+        wink.run("display-option contrast off", "display-option transparency off", "display-option differentiate off")
+        wink.wait("(the settings off, the driver standing in for the Mac's)",
+                  lambda s: display(s).startswith("display contrast=false transparency=false differentiate=false"))
+        check("a page is told there's no preference", media() == "false false", media())
+
+        for placement, where in (("left", "in the sidebar"), ("top", "on top")):
+            wink.run(f"tabs {placement}")
+            wink.wait(f"(the tabs {where})", lambda s: f" tabs={placement}" in s)
+            time.sleep(0.5)  # (its rows laid out)
+            quiet = picture()
+            wink.run("display-option contrast on")
+            wink.wait("(Increase Contrast on)", lambda s: display(s).startswith("display contrast=true "))
+            time.sleep(0.5)  # (drawn)
+            shapes = changed(quiet, picture())
+            # (An edge drawn round the field and round the tab: two shapes as wide as they are. What shows on a firmer
+            # fill changes too, as an icon's vibrant colour does, but in small shapes.)
+            outlines = [shape for shape in shapes if shape[1] >= 200 and shape[2] >= 30]
+            check(f"Increase Contrast, tabs {where}: the address field gets an edge and the tab in front an outline",
+                  len(outlines) >= 2, shapes[:6])
+            wink.run("display-option contrast off")
+            wink.wait("(Increase Contrast off)", lambda s: display(s).startswith("display contrast=false "))
+            time.sleep(0.5)
+            again = changed(quiet, picture())
+            check(f"...and off again, Wink looks just as it did (tabs {where})", sum(shape[0] for shape in again) < 20, again[:6])
+        wink.run("tabs left")
+        wink.wait("(the tabs in the sidebar again)", lambda s: " tabs=left" in s)
+
+        wink.run("display-option contrast on")
+        wink.wait("(Increase Contrast on)", lambda s: display(s).startswith("display contrast=true "))
+        check("the page is told at once: prefers-contrast is more", media() == "true false", media())
+        wink.run("display-option transparency on")
+        wink.wait("(Reduce Transparency on)", lambda s: " transparency=true " in display(s))
+        check("...and prefers-reduced-transparency is reduce", media() == "true true", media())
+        wink.run(f"navigate {web}/page/two")
+        wink.wait("(the next page)", lambda s: active(s) == "Page two" and "loading=false" in front(s))
+        check("a page loaded while they're on is told as it loads", media() == "true true", media())
+        wink.run("display-option contrast off", "display-option transparency off")
+        wink.wait("(both off)", lambda s: display(s).startswith("display contrast=false transparency=false "))
+        check("...and when they're off again, so is the page", media() == "false false", media())
+
+        # Translated is said by the button's colour; with Differentiate Without Colour, by a plate behind it too.
+        wink.run("translate-languages en")
+        wink.run(f"navigate {web}/tr/es")
+        state = wink.wait("(the page in Spanish, offered in English)", lambda s: offer(s) == "offered es>en", timeout=20)
+        wink.run("display-option differentiate on")
+        wink.wait("(Differentiate Without Colour on)", lambda s: " differentiate=true " in display(s))
+        check("offered, the Translate button has no plate (it isn't on)", " plate=on" not in button(wink.state()),
+              button(wink.state()))
+        at = button(state).split(" tab=", 1)[0].split(" at=", 1)[1].split(",")
+        wink.run(f"click {at[0]} {at[1]}")
+        state = wink.wait("translated, with Differentiate Without Colour the button says so by a plate as well as its colour",
+                          lambda s: offer(s).startswith("translated") and " plate=on" in button(s), timeout=60)
+        wink.run("display-option differentiate off")
+        wink.wait("...and without it, by its colour alone, as before",
+                  lambda s: " differentiate=false " in display(s) and " plate=on" not in button(s))
+        wink.run("display-option differentiate on")
+        wink.wait("(on again: the plate again)", lambda s: " plate=on" in button(s))
+        at = button(wink.state()).split(" tab=", 1)[0].split(" at=", 1)[1].split(",")
+        wink.run(f"click {at[0]} {at[1]}")
+        wink.wait("the page's own words back, the plate goes with the translation",
+                  lambda s: offer(s).startswith("offered") and " plate=on" not in button(s), timeout=20)
+    finally:
+        wink.run("translate-languages system", "tabs left")
+        for name in ("contrast", "transparency", "differentiate"):
+            wink.run(f"display-option {name} system")
         wink.run(f"window {before}", "close-window")
         wink.wait("(this section's window closed, and only it)", lambda s: count(s) == before)
 
@@ -6913,7 +7563,12 @@ def hide_items(wink, web, secure):
     wink.wait("after a relaunch, the page", lambda s: loaded("Clutter")(s) and wink.evaluate("typeof window.early") == "ok string")
     check("hides what was hidden before", eventually(lambda: shows("#consent") == "none") and f"everyday=[{everyday}=#consent]"
           in kept(wink.state()), (shows("#consent"), kept(wink.state())))
-    check("(from the first time it shows)", wink.evaluate("window.early") == "ok block,block,none,block", wink.evaluate("window.early"))
+    # (A brand-new tab's renderer can be handed Wink's script only as its first page comes: the page's own script may
+    # see the cookie bar then, and one frame be drawn with it. Measured: 1 to 3 times in 20, one frame each time.)
+    check("(from the first time it shows, or the frame after: its renderer had only just started)",
+          wink.evaluate("window.early") == "ok block,block,none,block" or eventually(lambda: wink.evaluate(
+              "drawnWith <= 2 && getComputedStyle(document.querySelector('#consent')).display === 'none'") == "ok 1"),
+          (wink.evaluate("window.early"), wink.evaluate("drawnWith")))
 
     wink.run(f"navigate {web}/clutter/strict")
     state = wink.wait("a page whose style policy (CSP) allows only its own styles",
@@ -7923,8 +8578,14 @@ def bookmarks_folders(wink, web, secure):
     check("...and a folder's in it", listed == ["Food 2", "Food 1", "-", "Open in New Tabs"], listed)
     listed = menu("Bookmarks | Deep")
     check("...one with only a folder in it", listed == ["Er", "-", "Open in New Tabs"], listed)
+    # (First a ⌘-click of no consequence, low in the sidebar: the last event AppKit has. An item chosen without a
+    # click of its own, as the driver, VoiceOver or Voice Control chooses one, takes no ⌘ from it.)
+    wink.run("click 120 700 cmd")
+    time.sleep(1.2)
+    alone = len(tabs(wink.state()))
     wink.run("menu-pick Bookmarks | Work | Work page")
     wink.wait("choosing a bookmark in a folder's menu opens it here", loaded("History w1"))
+    check("...in this tab, whatever click came last", len(tabs(wink.state())) == alone, tabs(wink.state()))
 
     # Open in New Tabs, from the menu: the folder's bookmarks and its folders', after the tab in front.
     before = [address(line) for line in tabs(wink.state())]
@@ -8017,14 +8678,1948 @@ def bookmarks_folders(wink, web, secure):
     wink.wait("(this section's windows closed)", lambda s: count(s) == first)
 
 
+@section
+def search_suggestions(wink, web, secure):
+    """Search suggestions while typing (Settings › Privacy) are off at first; on, the search engine's suggestions for what would be searched come under it, asked with no cookies, never for an address or from a private window."""
+    def count(state):
+        return state.count("browser window:")
+
+    def loaded(title):
+        return lambda s: active(s) == title and "loading=false" in front(s)
+
+    def rows(state, where="address"):
+        line = address(state) if where == "address" else (lines(state, "commandbar ") or [""])[0]
+        part = line.split(" rows=", 1)[1] if " rows=" in line else "[]"
+        return json.loads(part.split(" dropdown=", 1)[0] if where == "address" else part)
+
+    def summary(state):
+        return (lines(state, "suggestions ") or [""])[0]
+
+    def asked(text=None):
+        return [q for q, *_ in Site.suggested if text is None or q == text]
+
+    def typing(text):
+        """Text typed afresh into the address bar."""
+        wink.run("address", "address-type " + text)
+
+    first = count(wink.state())
+    Site.suggested.clear()
+    Site.suggest_hold.clear()
+    wink.run(f"suggest-url {web}/suggest?q=%s")  # (the search engine stands in here, so nothing goes out)
+    wink.run(f"navigate {web}/article")
+    wink.wait("(a page whose site keeps a cookie, at the address suggestions are asked)",
+              lambda s: "loading=false" in front(s) and "/article" in front(s))
+
+    # Off at first: what is typed stays on this Mac.
+    typing("quokka")
+    state = wink.wait("off at first, the address bar offers to search for what was typed",
+                      lambda s: rows(s)[:1] == ["search:quokka"])
+    time.sleep(0.8)
+    state = wink.state()
+    check("...and no suggestion of the engine's", not any(row.startswith("suggestion:") for row in rows(state)), rows(state))
+    check("...for nothing was asked", asked() == [] and "on=false asked=0 " in summary(state), (asked(), summary(state)))
+
+    # On: the engine's suggestions, under the search for what was typed.
+    wink.run("search-suggestions on")
+    typing("quokka")
+    state = wink.wait("on, the engine's suggestions come under the search for what was typed",
+                      lambda s: rows(s)[:5] == ["search:quokka", "suggestion:quokka one", "suggestion:quokka two",
+                                                "suggestion:quokka three", "suggestion:quokka four"])
+    check("...not what was typed, nor one twice, one that turns its text, one too long or over two lines; four at most",
+          [row for row in rows(state) if row.startswith("suggestion:")]
+          == ["suggestion:quokka one", "suggestion:quokka two", "suggestion:quokka three", "suggestion:quokka four"],
+          rows(state))
+    check("...with Ask Winky still last", rows(state)[-1] == "ask:quokka" and len(rows(state)) <= 7, rows(state))
+    check("the text was asked once, as typing paused, not once a letter", asked() == ["quokka"], asked())
+    _, cookie, agent, languages, referer = Site.suggested[0]
+    check("...with no cookie, though the site keeps one, and no Referer", cookie is None and referer is None,
+          (cookie, referer))
+    check("...as the browser asks for pages (its user agent and languages)",
+          "Chrome/" in agent and "CFNetwork" not in agent and languages == "en-US,fr-FR;q=0.9,de-DE;q=0.8",
+          (agent, languages))
+    check("(the driver counts it too)", "on=true asked=1 kept=1" in summary(state), summary(state))
+
+    wink.run("address-key down", "address-key down", "address-key enter")
+    wink.wait("choosing one searches for it (here it goes nowhere: the test's resolver)",
+              lambda s: " https://duckduckgo.com/?q=quokka%20two" in s)
+
+    typing("quokka")
+    state = wink.wait("the answer is kept: typed again, the suggestions are there at once",
+                      lambda s: "suggestion:quokka one" in rows(s), timeout=3)
+    time.sleep(0.5)
+    check("...and nothing is asked again", asked() == ["quokka"], asked())
+
+    # Never an address, nor very long text.
+    for text in ("quokka.test", "localhost:8080", f"{web}/page/quokka", "https://quokka.example/burrow?q=1",
+                 ("quokka " * 15).strip(), "quokka@burrow.example", "write to quokka@burrow.example",
+                 "mailto:quokka@burrow.example", "tel:+352621000000"):
+        typing(text)
+        wink.wait(f"(typed: {text[:40]})", lambda s, text=text: f" text={text} " in address(s) and rows(s))
+    time.sleep(0.8)
+    check("an address is never asked about, nor text over 100 characters, an email address or a mailto: or tel: link",
+          asked() == ["quokka"], asked())
+
+    # An answer for text typed over since never shows.
+    typing("held")
+    check("(a question that takes its time)", eventually(lambda: asked("held") == ["held"], 5), asked())
+    wink.run("address-type x")
+    state = wink.wait("the text typed on is asked about, and its answer shows",
+                      lambda s: "suggestion:heldx one" in rows(s))
+    Site.suggest_hold.set()
+    time.sleep(1.0)
+    state = wink.state()
+    check("...and the late answer for the text before it never does",
+          [row for row in rows(state) if row.startswith("suggestion:")][:1] == ["suggestion:heldx one"], rows(state))
+
+    # Nor one that comes once the suggestions were sent away.
+    Site.suggest_hold.clear()
+    typing("held")
+    check("(another question that takes its time)", eventually(lambda: asked("held") == ["held", "held"], 5), asked())
+    wink.run("address-key escape")
+    wink.wait("Escape puts the address back", lambda s: "dropdown=hidden" in address(s))
+    Site.suggest_hold.set()
+    time.sleep(1.0)
+    state = wink.state()
+    check("...and the answer coming after it shows nothing", "dropdown=hidden" in address(state)
+          and not any(row.startswith("suggestion:") for row in rows(state)), address(state))
+    wink.run("address-key escape")
+
+    # An answer that isn't one shows nothing, and a redirect isn't followed.
+    for text in ("broken", "fail", "huge", "moved"):
+        typing(text)
+        check(f"(asked about “{text}”)", eventually(lambda text=text: text in asked(), 5), asked())
+        time.sleep(0.6)
+        state = wink.state()
+        check(f"an answer that is {'no list' if text == 'broken' else 'a failure' if text == 'fail' else 'too big' if text == 'huge' else 'a redirect'} adds no rows",
+              rows(state)[:1] == [f"search:{text}"]
+              and not any(row.startswith("suggestion:") for row in rows(state)), rows(state))
+    check("...and the redirect wasn't followed", "elsewhere" not in asked(), asked())
+    wink.run("address-key escape", "address-key escape")
+
+    # The command bar has them too.
+    wink.run("commandbar", "query wombat")
+    state = wink.wait("the command bar shows them too",
+                      lambda s: rows(s, "commandbar")[:3] == ["search:wombat", "suggestion:wombat one",
+                                                               "suggestion:wombat two"])
+    check("...asked once", asked("wombat") == ["wombat"], asked())
+    check("no question carried a cookie: not the site's, nor the one the engine's answers set, nor a Referer",
+          all(cookie is None and referer is None for _, cookie, _, _, referer in Site.suggested),
+          [(q, cookie, referer) for q, cookie, _, _, referer in Site.suggested if cookie or referer])
+    wink.run("hide-commandbar")
+
+    # A private window never asks, nor shows what was asked before.
+    wink.run(f"private {web}/page/burrow")
+    wink.wait("(a private window)", lambda s: "private=true" in s and loaded("Page burrow")(s))
+    before = len(asked())
+    typing("quokka")
+    wink.wait("(typed in it)", lambda s: rows(s)[:1] == ["search:quokka"])
+    typing("platypus")
+    wink.wait("(and something new)", lambda s: rows(s)[:1] == ["search:platypus"])
+    time.sleep(0.8)
+    state = wink.state()
+    check("a private window shows no suggestions, not even those kept",
+          not any(row.startswith("suggestion:") for row in rows(state)), rows(state))
+    check("...and asks nothing", len(asked()) == before, asked())
+    wink.run("address-key escape", "address-key escape", "close-window")
+    wink.wait("(the private window closed)", lambda s: count(s) == first)
+    wink.run(f"window {first - 1}")
+
+    # Clearing browsing data forgets the answers kept, as does turning suggestions off.
+    wink.run(f"clear-data since {time.time():.0f}")
+    state = wink.wait("Clear Browsing Data forgets the answers kept", lambda s: " kept=0" in summary(s))
+    typing("quokka")
+    wink.wait("...so the text is asked about afresh", lambda s: "suggestion:quokka one" in rows(s))
+    check("(asked a second time)", asked("quokka") == ["quokka", "quokka"], asked())
+    wink.run("address-key escape", "address-key escape")
+
+    # An answer that comes once browsing data was cleared is neither kept nor shown.
+    Site.suggest_hold.clear()
+    typing("held")
+    check("(a question that takes its time, once more)", eventually(lambda: asked("held") == ["held"] * 3, 5), asked())
+    wink.run(f"clear-data since {time.time():.0f}")
+    wink.wait("(cleared while it was asked: nothing kept)", lambda s: " kept=0" in summary(s))
+    Site.suggest_hold.set()
+    time.sleep(1.0)
+    state = wink.state()
+    check("an answer that comes after Clear Browsing Data is neither kept nor shown",
+          " kept=0" in summary(state) and not any(row.startswith("suggestion:") for row in rows(state)),
+          (summary(state), rows(state)))
+    wink.run("address-key escape", "address-key escape")
+    typing("quokka")
+    wink.wait("(asked afresh, and kept)", lambda s: "suggestion:quokka one" in rows(s) and " kept=1" in summary(s))
+    wink.run("address-key escape", "address-key escape", "search-suggestions off")
+    state = wink.wait("turning them off forgets them too", lambda s: "on=false" in summary(s) and " kept=0" in summary(s))
+    before = len(asked())
+    typing("quokka")
+    wink.wait("(typed once more)", lambda s: rows(s)[:1] == ["search:quokka"])
+    time.sleep(0.8)
+    state = wink.state()
+    check("...and off, nothing shows or is asked", len(asked()) == before
+          and not any(row.startswith("suggestion:") for row in rows(state)), (asked(), rows(state)))
+
+    # Cleanup.
+    wink.run("address-key escape", "address-key escape", "suggest-url")
+
+
+@section
+def answers(wink, web, secure):
+    """Sums and unit conversions are answered in the address bar as they're typed, worked out on this Mac (nothing is
+    asked of the search engine for them): the answer comes right under the row that searches, so Return still searches,
+    and the engine's suggestions come under the answer. Choosing it copies the number alone (the test copy's own board)
+    and says so for a moment, the page left as it was and the keys back on it. Numbers are read and written the Mac's
+    way (where a comma is the decimal mark, "2,5" and "1.000"; "2.5" is read there too). Plain numbers, dates, phone and
+    book numbers, addresses and versions get no answer, nor does what has no finite answer, nor very long text. The
+    command bar and a private window answer too."""
+    def count(state):
+        return state.count("browser window:")
+
+    def loaded(title):
+        return lambda s: active(s) == title and "loading=false" in front(s)
+
+    def rows(state, where="address"):
+        line = address(state) if where == "address" else (lines(state, "commandbar ") or [""])[0]
+        part = line.split(" rows=", 1)[1] if " rows=" in line else "[]"
+        return json.loads(part.split(" dropdown=", 1)[0] if where == "address" else part)
+
+    def notice(state):
+        found = lines(window(state), "zoom chip=")
+        return found[0].split(" notice=", 1)[1].split(" kept=", 1)[0] if found else "?"
+
+    def keys(state):
+        found = lines(window(state), "first responder=")
+        return found[0].split(" of=", 1)[1].split(" ", 1)[0] if found else "?"
+
+    def copied():
+        return wink.output("copied", "copied.txt").split(" types=", 1)[0]
+
+    def typing(text):
+        """Text typed afresh into the address bar."""
+        wink.run("address", "address-type " + text)
+
+    def answered(texts, locale):
+        """Each text's answer as the address bar works it out, with numbers `locale`'s way."""
+        wink.run(f"answer-locale {locale}")
+        path = os.path.join(DEBUG, "answers-in.txt")
+        with open(path, "w") as f:
+            f.write("\n".join(texts))
+        return dict(zip(texts, wink.output(f"answers {path}", "answers.txt").split("\n")))
+
+    def wrong(expected, found):
+        return {text: (want, found.get(text)) for text, want in expected.items() if found.get(text) != want}
+
+    # What is worked out, and how it's written (the United States' way with numbers).
+    sums = {
+        "2+2": "4|4", "2 + 2 * 3": "8|8", "(2+2)*3": "12|12", "2^10": "1,024|1024", "2**10": "1,024|1024",
+        "2^3^2": "512|512", "-2^2": "-4|-4", "2^-1": "0.5|0.5", "15% of 80": "12|12", "80 + 15%": "92|92",
+        "80 - 15%": "68|68", "80 * 15%": "12|12", "10!": "3,628,800|3628800", "0!": "1|1", "1/3": "0.3333333333|0.3333333333",
+        "0.1+0.2": "0.3|0.3", "sqrt(16)": "4|4", "sqrt 16 + 9": "13|13", "√16": "4|4", "sin(30°)": "0.5|0.5",
+        "sin(pi)": "0|0", "ln(e)": "1|1", "log 1000": "3|3", "log2(8)": "3|3", "2(3+4)": "14|14", "(1+2)(3+4)": "21|21",
+        "2pi*3": "18.84955592|18.84955592", "3x4": "12|12", "6×7": "42|42", "8÷2": "4|4", "5−3": "2|2", "10 mod 3": "1|1",
+        "-7 mod 3": "2|2", "2^40": "1,099,511,627,776|1099511627776", "2^1000": "1.071508607E301|1.071508607E301",
+        "1e3*2": "2,000|2000", "1,000*3": "3,000|3000", "2,5*4": "10|10", "1,234.5+0.5": "1,235|1235", "2+2=": "4|4",
+        "=2+2": "4|4", "abs -4": "4|4", "round(2.5)": "3|3", "floor(-2.5)": "-3|-3", "e+1": "3.718281828|3.718281828",
+        "80 + -15%": "68|68",
+    }
+    found = answered(list(sums), "en_US")
+    check("sums are worked out: + − × ÷, powers right to left, % (80 + 15% adds 15% of 80), !, mod, functions, "
+          "pi and e, side by side (2(3+4)), = before or after", not wrong({t: "calculation|" + a for t, a in sums.items()}, found),
+          wrong({t: "calculation|" + a for t, a in sums.items()}, found))
+    conversions = {
+        "10 km in mi": "6.21371 mi|6.21371", "10km→mi": "6.21371 mi|6.21371", "1 mile to km": "1.60934 km|1.60934",
+        "100 f in c": "37.7778°C|37.7778", "72°F to °C": "22.2222°C|22.2222", "-40 c in f": "-40°F|-40",
+        "0 K in C": "-273.15°C|-273.15", "1 cup in ml": "236.588 mL|236.588", "1 l in cups": "4.22675 cups|4.22675",
+        "1 cup as tbsp": "16 tbsp|16", "5 in in cm": "12.7 cm|12.7", "10 cm in in": "3.93701 in|3.93701",
+        "6' in cm": "182.88 cm|182.88", "1 kg in lb": "2.20462 lb|2.20462", "100 kmh in mph": "62.1371 mph|62.1371",
+        "1 acre in m2": "4,046.86 m²|4046.86", "90 minutes in hours": "1.5 h|1.5", "1 day in hours": "24 h|24",
+        "2 weeks in days": "14 days|14", "1 GB in MB": "1,000 MB|1000", "1 Gb in MB": "125 MB|125",
+        "1 GiB in MiB": "1,024 MiB|1024", "500 kcal in kJ": "2,092 kJ|2092", "1 atm in psi": "14.6959 psi|14.6959",
+        "180 deg in rad": "3.14159 rad|3.14159", "30 mpg in l/100km": "7.84049 L/100 km|7.84049",
+        "1/2 cup in ml": "118.294 mL|118.294", "1 imperial gallon in l": "4.54609 L|4.54609", "1 in. in cm": "2.54 cm|2.54",
+        "8 fl oz in cups": "1 cup|1", "1 gal in qt": "4 qt|4", "3 tsp in tbsp": "1 tbsp|1", "16 oz in lb": "1 lb|1",
+        "1 st in lb": "14 lb|14", "1 knot in km/h": "1.852 km/h|1.852",
+    }
+    found = answered(list(conversions), "en_US")
+    check("units are converted: lengths, weights, temperatures, US cups and gallons (and imperial), speeds, areas, times, "
+          "file sizes (a GB is 1000 MB, a GiB 1024 MiB), energy, pressure, angles and fuel use",
+          not wrong({t: "conversion|" + a for t, a in conversions.items()}, found),
+          wrong({t: "conversion|" + a for t, a in conversions.items()}, found))
+    nothing = ["42", "-5", "pi", "2pi", "(5)", "100%", "1 2", "2+", "((1+2)", "1/0", "0/0", "sqrt(-1)", "2^5000", "171!",
+               "tan(90°)", "2020-12-13", "13/12/2026", "555-123-4567", "978-3-16-148410-0", "192.168.1.1", "1.2.3",
+               "localhost:8080", "example.com", "C++", "1+1=2", "10 usd in eur", "10 km in kg", "1 in 3", "top 10 to do",
+               "c to f", "10 km", "1.2.3*2", "1,2,3*2", "1 2+3", "2 of 3", "99999999999!", "2" + "+2" * 80]
+    found = answered(nothing, "en_US")
+    check("a plain number, a constant, what isn't finished or has no finite answer, a date, a phone or book number, "
+          "an address or a version, money, units of two kinds, and text over 160 characters get none",
+          all(found.get(text) == "none" for text in nothing), {t: a for t, a in found.items() if a != "none"})
+    mac = {
+        "2,5*4": "calculation|10|10", "2.5*4": "calculation|10|10", "1.000*3": "calculation|3.000|3000",
+        "1,000*3": "calculation|3|3", "1.234,5+0,5": "calculation|1.235|1235", "1/3": "calculation|0,3333333333|0,3333333333",
+        "2^40": "calculation|1.099.511.627.776|1099511627776", "1,5 km in m": "conversion|1.500 m|1500",
+        "10 km in mi": "conversion|6,21371 mi|6,21371",
+    }
+    found = answered(list(mac), "de_DE")
+    check("where a comma is the decimal mark, numbers are read and written so, and 2.5 is still read",
+          not wrong(mac, found), wrong(mac, found))
+
+    # In the address bar.
+    first = count(wink.state())
+    Site.suggested.clear()
+    wink.run(f"suggest-url {web}/suggest?q=%s", "answer-locale en_US")
+    wink.run(f"new-window {web}/page/sums")
+    wink.wait("(a window of this section's own)", lambda s: count(s) == first + 1 and loaded("Page sums")(s))
+    tabs = len(titles(wink.state()))
+    typing("2+2")
+    state = wink.wait("a sum typed in the address bar is answered right under the row that searches for it",
+                      lambda s: rows(s)[:2] == ["search:2+2", "answer:= 4"])
+    check("...with Ask Winky still last", rows(state)[-1] == "ask:2+2" and len(rows(state)) <= 7, rows(state))
+    wink.run("address-key down", "address-key enter")
+    state = wink.wait("choosing it says what it copied, for a moment", lambda s: notice(s) == "Copied 4")
+    check("...which is the answer alone, on the board copies go to", copied() == "text=4", copied())
+    check("...the page left as it was, in the same tab", loaded("Page sums")(state) and "/page/sums" in front(state)
+          and len(titles(state)) == tabs, (front(state), titles(state)))
+    check("...the address bar done with, and the keys back on the page", "editing=false" in address(state)
+          and keys(state) == "page", (address(state), lines(window(state), "first responder=")))
+    time.sleep(0.6)
+    check("nothing was asked of the search engine (its suggestions are off)", Site.suggested == [], Site.suggested)
+
+    typing("10 km in mi")
+    wink.wait("a conversion is answered there too", lambda s: rows(s)[:2] == ["search:10 km in mi", "answer:= 6.21371 mi"])
+    wink.run("address-key down", "address-key enter")
+    wink.wait("...and choosing it copies the number", lambda s: notice(s) == "Copied 6.21371")
+    check("...alone, without its unit", copied() == "text=6.21371", copied())
+
+    # Right under the search, above the pages that match.
+    wink.run(f"navigate {web}/page/6x7")
+    wink.wait("(a page with a sum in its name, now in history)", loaded("Page 6x7"))
+    wink.run(f"navigate {web}/page/sums")
+    wink.wait("(back on the page)", loaded("Page sums"))
+    typing("6x7")
+    state = wink.wait("the answer comes right under the search, above the pages that match",
+                      lambda s: rows(s)[:3] == ["search:6x7", "answer:= 42", "history:Page 6x7"])
+    check("...and Ask Winky last", rows(state)[-1] == "ask:6x7", rows(state))
+    wink.run("address-key escape", "address-key escape")
+
+    for text in ("42", "2020-12-13", "quokka"):
+        typing(text)
+        state = wink.wait(f"(typed: {text})", lambda s, text=text: f" text={text} " in address(s) and rows(s))
+        check(f"“{text}” gets no answer", not any(row.startswith("answer:") for row in rows(state)), rows(state))
+        wink.run("address-key escape", "address-key escape")
+
+    # With the engine's suggestions on, theirs come under the answer.
+    wink.run("search-suggestions on")
+    typing("6*7")
+    state = wink.wait("with the search engine's suggestions on, the answer stays right under the search, theirs under it",
+                      lambda s: rows(s)[:4] == ["search:6*7", "answer:= 42", "suggestion:6*7 one", "suggestion:6*7 two"])
+    check("...and Ask Winky still last, in the rows there's room for", rows(state)[-1] == "ask:6*7" and len(rows(state)) <= 7,
+          rows(state))
+    wink.run("address-key enter")
+    wink.wait("Return still searches for what was typed (here it goes nowhere: the test's resolver)",
+              lambda s: " https://duckduckgo.com/?q=6" in s)
+    wink.run("search-suggestions off", f"navigate {web}/page/sums")
+    wink.wait("(back on the page)", loaded("Page sums"))
+
+    # The Mac's way with numbers.
+    wink.run("answer-locale de_DE")
+    typing("1234*1000")
+    wink.wait("where a comma is the decimal mark, the answer is written so", lambda s: rows(s)[1:2] == ["answer:= 1.234.000"])
+    wink.run("address-key down", "address-key enter")
+    wink.wait("(copied)", lambda s: notice(s) == "Copied 1234000")
+    check("...and copied without the dots that group its thousands", copied() == "text=1234000", copied())
+    typing("2,5*4")
+    wink.wait("...and a comma typed there is the decimal mark", lambda s: rows(s)[1:2] == ["answer:= 10"])
+    wink.run("address-key escape", "address-key escape", "answer-locale en_US")
+
+    # The command bar.
+    wink.run("commandbar", "query 15% of 80")
+    state = wink.wait("the command bar answers too", lambda s: rows(s, "commandbar")[:2] == ["search:15% of 80", "answer:= 12"])
+    wink.run("commandbar-choose 1")
+    state = wink.wait("...and choosing it there copies it", lambda s: notice(s) == "Copied 12")
+    check("...the bar gone, no tab opened", copied() == "text=12" and "commandbar visible=false" in state
+          and len(titles(state)) == tabs, (copied(), lines(state, "commandbar "), titles(state)))
+
+    # A private window.
+    wink.run(f"private {web}/page/private-sums")
+    wink.wait("(a private window)", lambda s: "private=true" in s and loaded("Page private-sums")(s))
+    typing("2^10")
+    wink.wait("a private window answers too: nothing of it is kept or sent", lambda s: rows(s)[:2] == ["search:2^10", "answer:= 1,024"])
+    wink.run("address-key escape", "address-key escape", "close-window")
+    wink.wait("(the private window closed)", lambda s: count(s) == first + 1)
+    wink.run(f"window {first}")
+
+    # Cleanup.
+    wink.run("suggest-url", "answer-locale -", "close-window")
+    wink.wait("(this section's window closed)", lambda s: count(s) == first)
+
+
+@section
+def frequent_sites(wink, web, secure):
+    """The new tab bar (⌘T), before anything is typed, offers the sites visited most after the open tabs, as
+    Safari's start page and Chrome's new tab do: one row a site (its page visited most), a site's visits weighing
+    less the longer ago they were, a site once it has been visited twice; never a site open in a tab, never a
+    search's results (they'd say what was searched), never in a private window, and none with Settings › Privacy
+    › Show frequently visited sites off. Choosing one opens it in a new tab."""
+    port = web.rsplit(":", 1)[1]
+    one, two, once, old = OFTEN_HOSTS
+    kept_open = HISTORY_HOSTS[1]
+
+    def count(state):
+        return state.count("browser window:")
+
+    def loaded(title):
+        return lambda s: active(s) == title and "loading=false" in front(s)
+
+    def at(host, name):
+        return f"http://{host}:{port}/page/{name}"
+
+    def rows(state):
+        line = (lines(state, "commandbar ") or [""])[0]
+        return json.loads(line.split(" rows=", 1)[1]) if " rows=" in line else []
+
+    def sites(state):  # the rows offered as sites visited often
+        return [row.split(":", 1)[1] for row in rows(state) if row.startswith("history:")]
+
+    def tab_count(state):
+        head = window(state).splitlines()[:1]
+        return int(head[0].split(" tabs=", 1)[1].split()[0]) if head else -1
+
+    def bar(label, until=lambda s: True):
+        wink.run("commandbar")
+        return wink.wait(label, lambda s: "commandbar visible=true text= " in s and until(s))
+
+    seeds = [(at(one, "inbox"), 5000, 0, "Inbox of one"), (at(one, "front"), 2000, 0, "Front of one"),
+             (at(two, "news"), 3000, 0, "News of two"), (at(once, "only"), 1, 0, "Only once"),
+             (at(old, "long-ago"), 600000, 400, "Long ago"), (at(kept_open, "often"), 7000, 0, "Open and often"),
+             ("https://duckduckgo.com/?q=a+private+matter&t=h_", 8000, 0, "a private matter at DuckDuckGo"),
+             ("https://www.google.com/search?sca_esv=1&q=another+matter", 8000, 0, "another matter - Google Search")]
+    for url, visits, days, title in seeds:
+        wink.run(f"history-visits {url} {visits} {days} {title}")
+
+    before = count(wink.state())
+    wink.run(f"new-window {web}/page/frequent")
+    wink.wait("(a window of this section's own)", lambda s: count(s) == before + 1 and loaded("Page frequent")(s))
+    wink.run(f"open {at(kept_open, 'open-now')}")
+    wink.wait("(a tab on a site visited often, open)", loaded("Page open-now"))
+
+    state = bar("(the new tab bar, nothing typed)", lambda s: len(sites(s)) >= 3)
+    listed = rows(state)
+    check("after the open tabs come the sites visited most", listed == [r for r in listed if r.startswith("tab:")]
+          + [r for r in listed if r.startswith("history:")], listed)
+    check("...those visited most lately first; one visited more, but long ago, after them",
+          sites(state)[:3] == ["Inbox of one", "News of two", "Long ago"], sites(state))
+    check("one row a site, by its page visited most", "Front of one" not in sites(state), sites(state))
+    check("a site visited once isn't one visited often", "Only once" not in sites(state), sites(state))
+    check("never a search's results, which would say what was searched",
+          not [site for site in sites(state) if "matter" in site], sites(state))
+    check("never a site open in a tab (it's a tab away)", "Open and often" not in sites(state), sites(state))
+
+    tabs = tab_count(state)
+    wink.run(f"commandbar-choose {listed.index('history:Inbox of one')}")
+    state = wink.wait("choosing one opens it in a new tab", lambda s: loaded("Page inbox")(s) and tab_count(s) == tabs + 1)
+    check("(and the bar goes)", "commandbar visible=false" in state, (lines(state, "commandbar ") or ["?"])[0])
+    state = bar("(the new tab bar again)", lambda s: bool(sites(s)))
+    check("now that its site is open in a tab, it isn't offered", sites(state)[:2] == ["News of two", "Long ago"],
+          sites(state))
+    wink.run("hide-commandbar")
+
+    wink.run("frequent-sites off")
+    state = bar("(the new tab bar, with Show frequently visited sites off)")
+    check("Settings › Privacy › Show frequently visited sites off: none", sites(state) == [], rows(state))
+    wink.run("hide-commandbar", "frequent-sites on")
+
+    wink.run(f"private {web}/page/frequent-private")
+    wink.wait("(a private window)", lambda s: count(s) == before + 2 and loaded("Page frequent-private")(s))
+    state = bar("(its new tab bar)")
+    check("a private window is offered none (they come from the history)", sites(state) == [], rows(state))
+    wink.run("hide-commandbar", "close-window")
+    wink.wait("(the private window closed)", lambda s: count(s) == before + 1)
+
+    urls = [url for url, *_ in seeds]
+    wink.run(f"window {before}", f"history-view-menu {' '.join(urls)} | Delete {len(urls)} Pages", "close-window")
+    wink.wait("(this section's window closed, and only it)", lambda s: count(s) == before)
+
+
+@section
+def task_manager(wink, web, secure):
+    """Window › Task Manager: what each process of Wink's takes, a page's named by its tabs; a page's process ends."""
+    port = web.rsplit(":", 1)[1]
+
+    def rows(state):
+        line = (lines(state, "task manager ") or [""])[0]
+        return json.loads(line.split(" rows=", 1)[1]) if " rows=" in line else []
+
+    def row(state, name):
+        return next((r for r in rows(state) if r["name"] == name), None)
+
+    def loaded(title):
+        return lambda s: active(s) == title and "loading=false" in front(s)
+
+    def measured(*names):  # those rows there, each measured twice (its share of the processor known)
+        return lambda s: all(row(s, n) and row(s, n)["memory"] > 0 and row(s, n)["cpu"] >= 0 for n in names)
+
+    def stopped(state):  # (crashed, ended)
+        line = (lines(window(state), "page questions") or [""])[0]
+        crashed = line.split(" crashed=", 1)[-1].split(" ended=", 1)[0]
+        return crashed, line.split(" ended=", 1)[-1]
+
+    wink.run(f"navigate {web}/hungry")
+    wink.wait("(a page that holds on to 320 MB)", loaded("Hungry page"))
+    wink.run(f"open {web}/spinning")
+    wink.wait("(one whose worker keeps a processor busy)", loaded("Spinning page"))
+    wink.run(f"open http://{THIRD_HOST}:{port}/page/other")
+    wink.wait("(one of another site)", loaded("Page other"))
+    tabs_before = len(lines(window(wink.state()), "tab "))
+    try:
+        wink.run("menu-pick Window | Task Manager")
+        state = wink.wait("Window › Task Manager opens it, measuring once a second",
+                          lambda s: "task manager open=true timer=true" in s)
+        state = wink.wait("(each page measured)", measured("Hungry page", "Spinning page", "Page other", "Wink"), timeout=20)
+        wink_row, hungry, spinning, other = (row(state, n) for n in ("Wink", "Hungry page", "Spinning page", "Page other"))
+        check("Wink's own process is listed, and can't be ended", wink_row["kind"] == "browser" and not wink_row["end"], wink_row)
+        engine = [r for r in rows(state) if r["kind"] in ("gpu", "utility")]
+        check("so are the engine's, in plain words", {"Graphics", "Network"} <= {r["name"] for r in engine}
+              and not any(r["end"] for r in engine), [(r["name"], r["end"]) for r in engine])
+        check("a page's process is named by its tab, and can be ended",
+              all(r["kind"] == "renderer" and r["end"] and r["tabs"] == [r["name"]] for r in (hungry, spinning, other)),
+              (hungry, spinning, other))
+        check("with the memory it takes", hungry["memory"] > spinning["memory"] + 200_000_000 and hungry["shown"].endswith(" MB"),
+              (hungry["shown"], spinning["shown"]))
+        # (Measured each second: a busy Mac can hold the worker back for a moment, so the share is given a few.)
+        state = wink.wait("and its share of the processor", lambda s: row(s, "Spinning page")["cpu"] > 50
+                          and row(s, "Page other")["cpu"] < 20 and row(s, "Hungry page")["cpu"] < 20, timeout=6)
+        memories = [r["memory"] for r in rows(state)]
+        check("largest first", rows(state)[0]["name"] == "Hungry page" and memories == sorted(memories, reverse=True),
+              [(r["name"], r["memory"]) for r in rows(state)])
+        check("every process of Wink's, each once", len({r["pid"] for r in rows(state)}) == len(rows(state)) >= 6,
+              [r["pid"] for r in rows(state)])
+        # Measured again at once (as End Process has it), a process keeps its share rather than lose it for a second.
+        wink.run("task-manager-measure", "wait 0.25", "task-manager-measure")
+        time.sleep(0.6)
+        state = wink.state()
+        check("measured again at once, each process keeps its share", rows(state) and all(r["cpu"] >= 0 for r in rows(state)),
+              [(r["name"], r["cpuShown"]) for r in rows(state)])
+        wink.run("task-manager-sort cpu")
+        wink.wait("a click on % CPU puts the busiest first", lambda s: rows(s) and rows(s)[0]["name"] == "Spinning page")
+        wink.run("task-manager-sort memory")
+
+        # A page stuck in a script, from before the Task Manager was opened, still answers to its tab's name.
+        wink.run("task-manager-close")
+        wink.run(f"open {web}/page/stuck")
+        wink.wait("(a page that will get stuck)", loaded("Page stuck"))
+        wink.evaluate("setTimeout(() => { for (;;) {} }, 50); 1")
+        time.sleep(1.5)
+        wink.run("task-manager")
+        state = wink.wait("a page stuck in a script is still named by its tab, busy",
+                          lambda s: row(s, "Page stuck") and row(s, "Page stuck")["cpu"] > 50, timeout=20)
+        wink.run("task-manager-end Page stuck")
+        state = wink.wait("End Process ends it", lambda s: stopped(s)[0] == '["Page stuck"]' and row(s, "Page stuck") is None)
+        check("its tab says it was ended, not that it crashed", stopped(state)[1] == '["Page stuck"]'
+              and "stopped page: This page was ended | Its process was ended in the Task Manager. Reload to load it again."
+              in state, (stopped(state), lines(window(state), "stopped page")))
+        check("the other tabs go on, measured as before", all(row(state, n) and row(state, n)["cpu"] >= 0
+                                                             for n in ("Hungry page", "Spinning page", "Page other")),
+              [(r["name"], r["cpuShown"]) for r in rows(state)])
+        wink.run("reload")
+        state = wink.wait("Reload loads it again", lambda s: loaded("Page stuck")(s) and stopped(s) == ("[]", "[]"))
+        state = wink.wait("(and it's listed again)", measured("Page stuck"), timeout=20)
+        wink.run("close")
+        wink.wait("(closed)", lambda s: active(s) != "Page stuck")
+
+        # Two tabs in one process: a window a page opens shares its process.
+        wink.run("popups-allow on")
+        try:
+            wink.evaluate("window.child = window.open('/page/child'); 1")
+            wink.wait("(a page's window, which comes as a tab)", loaded("Page child"))
+        finally:
+            wink.run("select-title Page other", "popups-allow off")
+        state = wink.wait("a process that holds two tabs' pages is named by both",
+                          lambda s: row(s, "Page other, Page child") is not None, timeout=20)
+        check("and either tab leads to it", row(state, "Page other, Page child")["tabs"] == ["Page other", "Page child"],
+              row(state, "Page other, Page child"))
+        wink.run("select-title Page child")
+        wink.wait("(the window's tab in front)", lambda s: active(s) == "Page child")
+        wink.run("close")
+        wink.wait("a tab closed while it's open goes from its row", lambda s: row(s, "Page other") is not None
+                  and row(s, "Page other, Page child") is None, timeout=20)
+
+        # Another site's frame has a process of its own.
+        wink.run(f"open {web}/framing")
+        wink.wait("(a page with another site's frame)", loaded("Framing page"))
+        framed = f"Frames from {TASK_FRAME_HOST}"
+        state = wink.wait("another site's frame is named by its site", lambda s: row(s, framed) is not None, timeout=20)
+        check("and leads to its tab", row(state, framed)["tabs"] == ["Framing page"] and row(state, framed)["end"],
+              row(state, framed))
+
+        # Double-click: to the tab.
+        wink.run("task-manager-show Spinning page")
+        state = wink.wait("a double-click goes to the page's tab", lambda s: active(s) == "Spinning page")
+        check("(the Task Manager stays open)", "task manager open=true timer=true" in state, lines(state, "task manager ")[0][:60])
+
+        # Wink's own processes can't be ended.
+        network = row(state, "Network")["pid"]
+        wink.run("task-manager-end Network", "task-manager-end Graphics", "task-manager-end Wink")
+        time.sleep(1.5)
+        state = wink.state()
+        check("Wink's own processes can't be ended from it", row(state, "Network") and row(state, "Network")["pid"] == network
+              and stopped(state) == ("[]", "[]"), (row(state, "Network"), stopped(state)))
+
+        # A sleeping tab has no process.
+        wink.run("sleep-keep Hungry page")
+        state = wink.wait("a sleeping tab has no process to list", lambda s: rows(s) and row(s, "Hungry page") is None, timeout=20)
+
+        # ⌘W closes it, not a tab behind it.
+        wink.run("task-manager-close-tab")
+        state = wink.wait("⌘W closes it", lambda s: "task manager open=false timer=false" in s)
+        check("and no tab", len(lines(window(state), "tab ")) == tabs_before + 1,  # (with the framing page's)
+              (tabs_before, len(lines(window(state), "tab "))))
+        wink.run("task-manager")
+        wink.wait("(open again)", lambda s: "task manager open=true timer=true" in s)
+    finally:
+        wink.run("task-manager-close")
+        for title in ("Page stuck", "Framing page", "Page child", "Page other", "Spinning page", "Hungry page"):
+            titles = [l.split(" title=", 1)[-1].split(" owner=", 1)[0] for l in lines(window(wink.state()), "tab ")]
+            if title in titles:  # (only those still there: Close closes whichever tab is in front)
+                wink.run(f"select-title {title}")
+                wink.wait(f"({title} in front)", lambda s, t=title: active(s) == t)
+                wink.run("close")
+        wink.wait("(its pages closed)", lambda s: not any(t in window(s) for t in ("Spinning page", "Hungry page", "Page child")))
+    state = wink.state()
+    check("closed, it measures nothing and holds no tab", "task manager open=false timer=false rows=[]" in state,
+          lines(state, "task manager ")[0][:90])
+
+
+@section
+def privacy_report(wink, web, secure):
+    """Wink › Privacy Report, as Safari's: the trackers and ad servers Wink blocked on the websites visited in the last
+    30 days, by website and by tracker, kept on the Mac (privacy-report.json, its owner's only) from one launch to the
+    next. Never a private window's websites, nor one whose protections are off; Clear Browsing Data clears it (for a
+    time: the websites used in it), Forget This Site forgets its website, and what's older than 30 days (or than
+    history is kept) goes. The shield's count for the session counts each request refused, however many come at once."""
+    port = web.rsplit(":", 1)[1]
+    one, two, plain, hidden, off, burst = REPORT_HOSTS
+    analytics, tags, research = REPORT_TRACKERS
+    saved_at = os.path.join(WORK, "home", "state", "privacy-report.json")
+
+    def report(state):
+        line = (lines(state, "privacy report ") or [""])[0]
+        fields = dict(part.split("=", 1) for part in line[len("privacy report "):].split(" ") if "=" in part)
+        for key in ("websites", "trackers-list"):
+            fields[key] = json.loads(fields.get(key, "[]"))
+        return fields
+
+    def blocked(state):  # what the tab in front's shield counts
+        found = re.search(r" blocked=(\d+) ", front(state))
+        return int(found.group(1)) if found else -1
+
+    def session(state):
+        return int(report(state).get("session", "-1"))
+
+    def sites(state):
+        return [row[0] for row in report(state)["websites"]]
+
+    def loaded(title):
+        return lambda s: active(s) == title and "loading=false" in front(s)
+
+    def at(host, name, *trackers, copies=1):
+        query = urllib.parse.urlencode({"t": ",".join(f"www.{tracker}" for tracker in trackers), "n": copies})
+        return f"http://{host}:{port}/report/{name}?{query}"
+
+    def windows(state):
+        return state.count("browser window:")
+
+    def tab_count(state):
+        head = window(state).splitlines()[:1]
+        return int(head[0].split(" tabs=", 1)[1].split()[0]) if head else -1
+
+    def kept():
+        try:
+            with open(saved_at) as f:
+                return json.load(f)
+        except FileNotFoundError:
+            return None
+
+    def settle():  # (the engine tells what it refused at most five times a second)
+        time.sleep(0.8)
+        return wink.state()
+
+    before = windows(wink.state())
+    try:
+        # With its protections off, a website is neither blocked nor in the report.
+        wink.run(f"new-window {at(off, 'off-first')}")
+        wink.wait("(a window of this section's own)", lambda s: windows(s) == before + 1 and loaded("Report off-first")(s))
+        wink.run("shields off", "privacy-report-clear")
+        wink.wait("(the website's protections off, and an empty report to start)", lambda s: report(s)["visited"] == "0")
+        wink.run(f"navigate {at(off, 'off', analytics)}")
+        wink.wait("(a page of it that asks for a tracker)", loaded("Report off"))
+        state = settle()
+        check("a website whose protections are off has nothing refused", blocked(state) == 0, front(state))
+        check("and isn't in the report", report(state)["visited"] == "0" and sites(state) == [], report(state))
+        wink.run("shields on")
+
+        start = session(wink.state())
+        wink.run(f"open {at('www.' + one, 'one', analytics, analytics, research)}")
+        state = wink.wait("a page's trackers refused: its shield counts each request",
+                          lambda s: loaded("Report one")(s) and blocked(s) == 3)
+        state = wink.wait("and so does the session's count", lambda s: session(s) == start + 3)
+        check("the report has the website (a page of www.… is the website's), and the trackers refused on it, each once, "
+              "by their sites", report(state)["websites"] == [[one, analytics, research]], report(state)["websites"])
+        start = session(state)
+        wink.run("reload")
+        wink.wait("loaded again, its count starts over, and counts each again",
+                  lambda s: loaded("Report one")(s) and blocked(s) == 3 and session(s) == start + 3)
+        state = settle()
+        check("(and no more: what Chromium asks for twice as it reads the page counts once)",
+              blocked(state) == 3 and session(state) == start + 3, (blocked(state), session(state) - start))
+        check("another website's picture it shows is no tracker", report(state)["trackers"] == "2"
+              and report(state)["visited"] == "1", report(state))
+
+        wink.run(f"open {at(two, 'two', analytics, tags)}")
+        wink.wait("(a second website, with one of the same trackers and another)",
+                  lambda s: loaded("Report two")(s) and blocked(s) == 2)
+        state = wink.wait("a tracker on two websites counts once, on two",
+                          lambda s: report(s)["trackers"] == "3" and report(s)["top"] == f"{analytics}:2")
+        check("trackers on the most websites first, with the websites", report(state)["trackers-list"][0] == [analytics, one, two],
+              report(state)["trackers-list"])
+        check("every website visited tried to load them: 100%", report(state)["percent"] == "100"
+              and report(state)["with"] == "2", report(state))
+
+        wink.run(f"open {at(plain, 'plain')}")
+        wink.wait("a website with no trackers counts as visited",
+                  lambda s: loaded("Report plain")(s) and report(s)["visited"] == "3")
+        state = settle()
+        check("and isn't listed: two of the three websites visited tried to load trackers, 67%",
+              report(state)["percent"] == "67" and sites(state) == [one, two], report(state))
+
+        start = session(wink.state())
+        wink.run(f"open {at(burst, 'burst', tags, copies=40)}")
+        wink.wait("forty refused at once: the shield counts forty", lambda s: loaded("Report burst")(s) and blocked(s) == 40)
+        state = wink.wait("and so does the session's count (each request, however many the engine tells of at once)",
+                          lambda s: session(s) == start + 40)
+        check("a website with forty requests to one tracker has one tracker", report(state)["websites"][-1] == [burst, tags],
+              report(state)["websites"])
+
+        visited = report(wink.state())["visited"]
+        wink.run(f"private {at(hidden, 'hidden', research)}")
+        wink.wait("(a private window's page, its tracker refused)", lambda s: loaded("Report hidden")(s) and blocked(s) == 1)
+        state = settle()
+        check("a private window's websites aren't in the report", report(state)["visited"] == visited
+              and hidden not in json.dumps(report(state)), report(state))
+        wink.run("close-window")
+        wink.wait("(the private window closed)", lambda s: windows(s) == before + 1)
+
+        menu = wink.output("menu Wink", "menubar.txt").splitlines()
+        check("Wink › Privacy Report, after Settings", "Privacy Report" in menu
+              and menu.index("Privacy Report") == menu.index("Settings…") + 1, menu)
+        state = wink.state()
+        tabs = tab_count(state)
+        wink.run("privacy-report")
+        wink.wait("it opens its window", lambda s: report(s)["open"] == "true")
+        spoken = wink.output("ax privacy-report", "ax.txt").splitlines()
+        check("which says how many trackers and ad servers were blocked, in how many days",
+              any("3" in line and "trackers and ad servers blocked in the last 30 days" in line for line in spoken), spoken)
+        check("on how many of the websites visited", any("75%" in line and "of the 4 websites you visited" in line for line in spoken),
+              spoken)
+        check("and the most widespread", any(analytics in line and "on 2 websites" in line for line in spoken), spoken)
+        check("then the websites, with how many trackers each", any(f"{one}, 2 trackers" in line for line in spoken)
+              and any(f"{burst}, 1 tracker" in line for line in spoken), spoken)
+        check("each closed to start with", f'text "" value="{research}"' not in spoken, spoken)
+        wink.run(f"privacy-report-open w {one}")
+        spoken = wink.output("ax privacy-report", "ax.txt").splitlines()
+        check("a website opened lists the trackers on it", f'text "" value="{research}"' in spoken
+              and f'text "" value="{analytics}"' in spoken, spoken)
+        wink.run("privacy-report-show trackers")
+        wink.wait("(its list of trackers)", lambda s: report(s)["showing"] == "trackers")
+        spoken = wink.output("ax privacy-report", "ax.txt").splitlines()
+        check("or the trackers, with the websites each was on", any(f"{analytics}, on 2 websites" in line for line in spoken)
+              and any(f"{research}, on 1 website" in line for line in spoken), spoken)
+        wink.run("privacy-report-close-tab")
+        state = wink.wait("⌘W closes it", lambda s: report(s)["open"] == "false")
+        check("and no tab", tab_count(state) == tabs, window(state).splitlines()[:1])
+
+        wink.run("privacy-report-save")
+        saved = kept() or {}
+        check("it's kept on the Mac, the owner's only", os.path.exists(saved_at)
+              and oct(os.stat(saved_at).st_mode & 0o777) == "0o600")
+        check("the websites visited and the trackers refused on them, nothing of a page's address",
+              sorted(saved) == sorted([one, two, plain, burst]) and sorted(saved[one]["trackers"]) == [analytics, research]
+              and "/report/" not in json.dumps(saved) and "collect" not in json.dumps(saved), saved)
+        wink.run(f"privacy-report-seed wink-report-ancient.test {research} 31")  # (written as if kept from before)
+        wink.relaunch()
+        state = wink.wait("after a relaunch, the same report", lambda s: report(s)["visited"] == "4" and report(s)["trackers"] == "3")
+        check("and what's older than 30 days went as Wink started", "wink-report-ancient.test" not in (kept() or {}), kept())
+        wink.run(f"privacy-report-seed wink-report-old.test {tags} 3",
+                 f"privacy-report-seed wink-report-ancient.test {research} 31",
+                 f"privacy-report-seed {one} stale-tracker.example 31")
+        state = wink.wait("a website used three days ago is in the report", lambda s: "wink-report-old.test" in sites(s))
+        check("one last used 31 days ago isn't, nor a tracker last refused then", "wink-report-ancient.test" not in sites(state)
+              and "stale-tracker.example" not in json.dumps(report(state)), report(state))
+        wink.run("privacy-report", "privacy-report-close")
+        wink.wait("(the report opened and closed)", lambda s: report(s)["open"] == "false")
+        saved = kept() or {}
+        check("and once the report has been opened, they aren't kept either", "wink-report-ancient.test" not in saved
+              and "stale-tracker.example" not in json.dumps(saved) and "wink-report-old.test" in saved, saved)
+        wink.run(f"privacy-report-seed wink-report-ancient.test {research} 31")
+        check("(one written as if kept from before)", "wink-report-ancient.test" in (kept() or {}), kept())
+        wink.run(f"open {at(two, 'two', analytics)}")
+        wink.wait("nor once anything is written: browsing on, without the report ever opened",
+                  lambda s: "wink-report-ancient.test" not in (kept() or {}), timeout=10)
+        wink.run(f"privacy-report-seed wink-report-week.test {research} 10", "history-retention 7")
+        state = wink.wait("with history kept a week, so is the report", lambda s: report(s)["days"] == "7")
+        check("a website used ten days ago isn't in it", "wink-report-week.test" not in sites(state)
+              and "wink-report-old.test" in sites(state), report(state))
+        wink.run("history-retention 90")
+        state = wink.wait("(history kept three months again)", lambda s: report(s)["days"] == "30")
+
+        visited = int(report(state)["visited"])
+        wink.run("select-title Report plain")
+        wink.wait("(the website with no trackers in front)", loaded("Report plain"))
+        wink.run("forget-site")
+        state = wink.wait("Forget This Site forgets the website in the report", lambda s: plain not in json.dumps(report(s)["websites"])
+                          and int(report(s)["visited"]) == visited - 1)
+        wink.wait("(its page loaded again)", loaded("Report plain"))
+        state = settle()
+        check("and loading it again isn't a visit (a reload)", int(report(state)["visited"]) == visited - 1, report(state))
+
+        wink.run("clear-data hour")
+        state = wink.wait("Clear Browsing Data for the last hour: the websites used in it go",
+                          lambda s: sites(s) == ["wink-report-old.test", "wink-report-week.test"])
+        check("the ones used before stay, with their trackers", report(state)["visited"] == "2"
+              and report(state)["trackers-list"] == [[tags, "wink-report-old.test"], [research, "wink-report-week.test"]], report(state))
+        wink.run("clear-data all")
+        state = wink.wait("all of it: the report is empty", lambda s: report(s)["visited"] == "0")
+        check("and nothing of it is left on the Mac", kept() is None, kept())
+        wink.run("privacy-report")
+        wink.wait("(the report opened, empty)", lambda s: report(s)["open"] == "true")
+        spoken = wink.output("ax privacy-report", "ax.txt").splitlines()
+        check("an empty report says so, and gives no share of no websites", any("Nothing yet" in line for line in spoken)
+              and not any("%" in line for line in spoken), spoken)
+        wink.run("privacy-report-close")
+    finally:
+        wink.run("history-retention 90")
+        state = wink.state()
+        if windows(state) > before:
+            wink.run("close-window")
+            wink.wait("(the section's window closed)", lambda s: windows(s) == before)
+
+
+@section
+def listen_to_page(wink, web, secure):
+    """View › Listen to Page: the page's article read aloud by the Mac's voice for its language, sentence by sentence, the sentence and the word marked on the page as they're said, with a player over the page; it starts where you are (or at a selection), follows along while you do, and stops when its page goes."""
+    port = web.rsplit(":", 1)[1]
+
+    def heard(state):
+        line = (lines(state, "listening ") or [""])[0]
+        out = {key: line.split(f" {key}=", 1)[1].split(" ", 1)[0] if f" {key}=" in line else ""
+               for key in ("phase", "reader", "sentence", "of", "first", "speed", "rate", "uttered")}
+        for key in ("tab", "voice", "said", "word"):
+            out[key] = json.JSONDecoder().raw_decode(line.split(f" {key}=", 1)[1])[0] if f" {key}=" in line else ""
+        out["sentences"] = json.loads(line.split(" sentences=", 1)[1]) if " sentences=" in line else []
+        out["at"] = int(out["sentence"] or 0)
+        return out
+
+    def phase(want):
+        return lambda s: heard(s)["phase"] == want
+
+    def marks():  # [the sentence marked, the word marked] on the page in front (None where nothing is)
+        return json.loads(wink.evaluate(LISTEN_MARKS).removeprefix("ok "))
+
+    def reader_marks():
+        return json.loads(wink.output("reader-eval " + LISTEN_MARKS, "eval.txt").removeprefix("ok "))
+
+    def bar(state):
+        return next((l.split("listen bar=", 1)[1] for l in lines(window(state), "listen bar=")), "-")
+
+    def items():  # the View menu's Listen items, as it would open
+        return [e for e in wink.output("menu View", "menubar.txt").splitlines() if "Listen" in e]
+
+    def controls():
+        return wink.output("ax", "ax.txt").splitlines()
+
+    def named(name, listed):
+        return [line for line in listed if line.startswith(f'button "{name}"')]
+
+    def loaded(title):
+        return lambda s: active(s) == title and "loading=false" in front(s)
+
+    def reader_mode(state):  # the tab in front: Reader "on", "available", or "-"
+        for line in lines(window(state), "tab "):
+            if f" title={active(state)} owner=" in line and " reader=" in line:
+                return line.split(" reader=", 1)[1].split(" ", 1)[0]
+        return ""
+
+    def plain(text):
+        return " ".join(text.split())
+
+    def scroll_y():
+        return float(wink.evaluate("scrollY").removeprefix("ok "))
+
+    def mark_in_view():  # the sentence marked is on screen
+        return wink.evaluate("(() => { const h = CSS.highlights.get('wink-listen'); if (!h || !h.size) return 'none';"
+                             " const box = [...h][0].getBoundingClientRect(); return box.bottom > 0 && box.top < innerHeight"
+                             " ? 'in' : 'out'; })()").removeprefix("ok ")
+
+    wink.run("listen-rate 0.9")  # (quick: the synthesizer's own rate, not a speed of the player's)
+    try:
+        # An article: what it reads, and the marks.
+        wink.run(f"navigate {web}/article")
+        wink.wait("(an article)", loaded("The Quiet Harbour | Tidewater Journal"))
+        check("View › Listen to Page is there for it, and Pause Listening is greyed out",
+              items() == ["Listen to Page", "Pause Listening (off)"], items())
+        wink.run("listen")
+        state = wink.wait("Listen to Page starts reading it", phase("speaking"), timeout=20)
+        said = heard(state)
+        check("by the Mac's voice for the page's language", said["voice"].startswith("en-"), said["voice"])
+        check("the article's title first", said["sentences"][:2] == ["The Quiet Harbour", "The harbour wakes before the town does."],
+              said["sentences"][:2])
+        everything = " ".join(said["sentences"])
+        check("then its words: paragraphs, headings, a caption, a list, a quote",
+              all(part in everything for part in ("For an hour the water belongs to the gulls", "Low tide",
+                                                  "Boats at rest by the north wall.", "Rope, tarred and coiled",
+                                                  "The tide is the only clock here", "Evening is the quietest hour of all.",
+                                                  "and nobody can name.")), said["sentences"])
+        check("and nothing else: no menu, advert, byline, code, hidden words, share box, comments, sidebar or footer",
+              not any(part in everything for part in ("Tidewater", "News", "Sponsored", "Mara Lind", "high water", "marmalade",
+                                                      "Share this", "Lovely piece", "Most read", "©")), said["sentences"])
+        check("from the start (the page is at its top)", said["first"] == "0", said["first"])
+        state = wink.wait("the sentence being said is marked on the page, and the word in it",
+                          lambda s: heard(s)["phase"] == "speaking" and (m := marks())[0] == heard(s)["said"]
+                          and m[1] and m[1] in m[0], timeout=10)
+        check("the page's own scripts can't see Wink's", wink.evaluate("typeof __winkListen") == "ok undefined",
+              wink.evaluate("typeof __winkListen"))
+        box = bar(state)
+        check("a player shows over the page", box != "-", box)
+        check("the menu says Stop Listening, and Pause Listening", items() == ["Stop Listening", "Pause Listening"], items())
+
+        # Pause, go on, a sentence on and back.
+        wink.run("listen-pause")
+        state = wink.wait("Pause pauses it", phase("paused"))
+        at = heard(state)["at"]
+        time.sleep(1.2)
+        state = wink.state()
+        check("and it stays on that sentence", heard(state)["phase"] == "paused" and heard(state)["at"] == at, heard(state)["at"])
+        check("still marked", marks()[0] == heard(state)["sentences"][at], marks())
+        check("the menu says Resume Listening", items() == ["Stop Listening", "Resume Listening"], items())
+        wink.run("listen-resume")
+        wink.wait("Resume goes on", lambda s: heard(s)["phase"] == "speaking" and heard(s)["at"] > at, timeout=10)
+        wink.run("listen-pause")
+        state = wink.wait("(paused again)", phase("paused"))
+        at = heard(state)["at"]
+        wink.run("listen-next")
+        state = wink.wait("Next Sentence, paused, goes on to the next one and stays paused",
+                          lambda s: heard(s)["phase"] == "paused" and heard(s)["at"] == at + 1)
+        wink.wait("(marked)", lambda s: marks()[0] == heard(s)["sentences"][at + 1])
+        wink.run("listen-resume")
+        wink.wait("and says it when it goes on", lambda s: heard(s)["phase"] == "speaking" and heard(s)["at"] >= at + 1
+                  and heard(s)["word"] != "")
+        wink.run("listen-pause")
+        state = wink.wait("(paused)", phase("paused"))
+        at = heard(state)["at"]
+        wink.run("listen-previous")
+        wink.wait("Previous Sentence goes back one", lambda s: heard(s)["at"] == at - 1 and heard(s)["phase"] == "paused")
+        wink.run("listen-resume")
+        wink.wait("and says that one", lambda s: heard(s)["phase"] == "speaking" and heard(s)["said"] == heard(s)["sentences"][at - 1])
+
+        # Speed: the player's menu.
+        at = heard(wink.state())["at"]
+        wink.run("listen-rate off", "listen-speed 1.5")
+        state = wink.wait("a faster speed says the sentence being said again, at its rate (not only the ones after it)",
+                          lambda s: heard(s)["speed"] == "1.5" and heard(s)["rate"] == "0.590" and heard(s)["uttered"] == "0.590"
+                          and heard(s)["at"] <= at + 1, timeout=5)
+        kept = subprocess.run(["defaults", "read", "app.wink.browser.test", "listenSpeed"], capture_output=True, text=True).stdout.strip()
+        check("and is kept for next time", kept == "1.5", kept)
+        wink.run("listen-speed 1", "listen-rate 0.9", "listen-previous", "listen-next")
+        wink.wait("(1×)", lambda s: heard(s)["speed"] == "1.0" and heard(s)["uttered"] == "0.900")
+
+        # The player, as VoiceOver finds it (a press is a click on it).
+        listed = controls()
+        check("the player's buttons have names", all(named(n, listed) for n in ("Pause", "Previous Sentence", "Next Sentence",
+                                                                               "Stop Listening")), [l for l in listed if "Sentence" in l or "Listening" in l or "Pause" in l])
+        row = named("The Quiet Harbour | Tidewater Journal", listed)
+        check("its tab says it's being read, and offers Pause Listening among its actions",
+              row and 'value="Reading aloud"' in row[0] and "Pause Listening" in row[0], row)
+        wink.output("ax-do Pause | press", "axdo.txt")
+        wink.wait("its Pause pauses", phase("paused"))
+        row = named("The Quiet Harbour | Tidewater Journal", controls())
+        check("(and its tab says so)", row and 'value="Reading aloud, paused"' in row[0] and "Resume Listening" in row[0], row)
+        wink.output("ax-do Resume | press", "axdo.txt")
+        wink.wait("its Resume goes on", phase("speaking"))
+        wink.output("ax-do Stop Listening | press", "axdo.txt")
+        state = wink.wait("its Stop stops", lambda s: heard(s)["phase"] == "idle" and bar(s) == "-")
+        check("and the marks go", marks() == [None, None], marks())
+        check("the menu says Listen to Page again", items() == ["Listen to Page", "Pause Listening (off)"], items())
+
+        # Where it starts: where you are, or at what's selected.
+        wink.run(f"navigate {web}/listen/long")
+        wink.wait("(a long page)", loaded("Long listen"))
+        wink.evaluate("document.getElementById('p20').scrollIntoView(); 1")
+        wink.run("listen")
+        state = wink.wait("a page scrolled down is read from where it shows", phase("speaking"), timeout=20)
+        said = heard(state)
+        check("(the first sentence in sight)", said["sentences"][int(said["first"])] == "Paragraph 20 begins here.",
+              said["sentences"][int(said["first"]) if said["sentences"] else 0:][:1])
+        wink.run("listen-stop")
+        wink.wait("(stopped)", phase("idle"))
+        wink.evaluate("(() => { const t = document.getElementById('p30').firstChild; const r = document.createRange();"
+                      " r.setStart(t, t.data.indexOf('word')); r.setEnd(t, t.data.indexOf('word') + 4);"
+                      " getSelection().removeAllRanges(); getSelection().addRange(r); return 1; })()")
+        wink.run("listen")
+        state = wink.wait("with words selected, from the sentence they start in", phase("speaking"), timeout=20)
+        said = heard(state)
+        check("(the selection's)", said["sentences"][int(said["first"])] == "It ends with word 30.",
+              said["sentences"][int(said["first"]):][:1] if said["sentences"] else said)
+        wink.run("listen-stop")
+        wink.wait("(stopped)", phase("idle"))
+
+        # Following along: the page scrolls to what's said while you follow it, and not once you've scrolled away.
+        last = wink.evaluate("getSelection().removeAllRanges(); scrollTo(0, 0); [...document.querySelectorAll('p')]"
+                             ".filter(p => p.getBoundingClientRect().bottom < innerHeight).pop().id").removeprefix("ok ")
+        n = int(last.removeprefix("p"))
+        wink.evaluate(f"(() => {{ const t = document.getElementById('{last}').firstChild; const r = document.createRange();"
+                      " r.setStart(t, t.data.indexOf('It ends')); r.setEnd(t, t.data.indexOf('It ends') + 2);"
+                      " getSelection().removeAllRanges(); getSelection().addRange(r); return 1; })()")
+        wink.run("listen")
+        state = wink.wait("(read from the foot of the window)", phase("speaking"), timeout=20)
+        check("(there)", heard(state)["said"] == f"It ends with word {n}.", heard(state)["said"])
+        wink.evaluate("getSelection().removeAllRanges(); 1")
+        wink.wait("as it reads on past the window's foot, the page scrolls to keep it in sight",
+                  lambda s: heard(s)["at"] >= int(heard(s)["first"]) + 3 and scroll_y() > 100 and mark_in_view() == "in", timeout=20)
+        wink.evaluate("dispatchEvent(new WheelEvent('wheel', { deltaY: -500 })); scrollTo(0, 0); 1")
+        at = heard(wink.state())["at"]
+        wink.wait("(it reads on)", lambda s: heard(s)["at"] >= at + 3, timeout=15)
+        check("someone who scrolled away is left where they are", scroll_y() < 50 and mark_in_view() == "out",
+              (scroll_y(), mark_in_view()))
+        wink.evaluate("(() => { const box = [...CSS.highlights.get('wink-listen')][0].getBoundingClientRect();"
+                      " scrollBy(0, box.top - innerHeight + 70); return 1; })()")
+        before = scroll_y()
+        wink.wait("scrolled back to it, it follows again", lambda s: scroll_y() > before + 100 and mark_in_view() == "in", timeout=20)
+        wink.run("listen-stop")
+        wink.wait("(stopped)", phase("idle"))
+
+        # The end: read to the last word, it stops by itself.
+        wink.run(f"navigate {web}/listen/marks")
+        wink.wait("(a short page)", loaded("Marks page"))
+        wink.run("listen")
+        wink.wait("(reading)", phase("speaking"), timeout=20)
+        state = wink.wait("read to the end, it stops by itself", lambda s: heard(s)["phase"] == "idle" and bar(s) == "-", timeout=20)
+        check("and takes its marks away", marks() == [None, None], marks())
+
+        # Nothing to read.
+        wink.run(f"navigate {web}/picture/listen.png")
+        wink.wait("(a picture)", lambda s: "loading=false" in front(s) and "listen.png" in active(s))
+        wink.run("listen")
+        wink.wait("a page with no words says so", lambda s: "notice=Nothing on this page to read aloud" in window(s)
+                  and heard(s)["phase"] == "idle", timeout=20)
+
+        # The language: the page's, or the one its words are in.
+        wink.run(f"navigate {web}/listen/french")
+        wink.wait("(a page in French)", loaded("Le port"))
+        wink.run("listen")
+        state = wink.wait("a page in French is read by a French voice", lambda s: heard(s)["voice"].startswith("fr-"), timeout=20)
+        wink.run("listen-stop", f"navigate {web}/listen/unmarked")
+        wink.wait("(a page in German that doesn't say so)", loaded("Der Hafen"))
+        wink.run("listen")
+        wink.wait("one in German that doesn't say so, by a German voice", lambda s: heard(s)["voice"].startswith("de-"), timeout=20)
+        wink.run("listen-stop")
+
+        # Footnote marks, words split across elements, a line break, spaces.
+        wink.run(f"navigate {web}/listen/marks")
+        wink.wait("(a page with footnotes)", loaded("Marks page"))
+        wink.run("listen")
+        state = wink.wait("(reading)", phase("speaking"), timeout=20)
+        check("a page in British English, by a British voice (the page's language before the one its words seem to be in)",
+              heard(state)["voice"].startswith("en-GB "), heard(state)["voice"])
+        check("footnote marks are left out, a line break ends a line, and spaces are one space",
+              [plain(t) for t in heard(state)["sentences"]] == ["Marks page", "The tide turned at noon.", "Gulls circled the mast.",
+                                                               "Ropes were coiled by hand", "A new line starts here.",
+                                                               "Spaces and line ends are one space."], heard(state)["sentences"])
+        wink.run("listen-pause")
+        wink.wait("(paused)", phase("paused"))
+        for _ in range(6):  # (to the third sentence)
+            at = heard(wink.state())["at"]
+            if at == 2:
+                break
+            wink.run("listen-next" if at < 2 else "listen-previous")
+            wink.wait("(moved)", lambda s, at=at: heard(s)["at"] != at)
+        wink.wait("a sentence split across a page's elements is marked whole",
+                  lambda s: heard(s)["at"] == 2 and marks()[0] == "Gulls circled the mast.")
+        wink.run("listen-stop")
+
+        # A page whose style policy (CSP) allows only its own styles: the marks still show, and nothing is refused.
+        wink.run(f"navigate {web}/clutter/strict")
+        wink.wait("(a page with a strict style policy)", loaded("Strict"))
+        wink.run("listen")
+        wink.wait("a strict page is marked too", lambda s: heard(s)["phase"] == "speaking" and marks()[0], timeout=20)
+        sheet = wink.evaluate("document.adoptedStyleSheets.some(s => [...s.cssRules].some(r => r.cssText.includes('wink-listen')))")
+        check("with its sheet", sheet in ("ok true", "ok 1"), sheet)
+        check("and nothing refused (or told to the site)", wink.evaluate("JSON.stringify(violations)") == "ok []",
+              wink.evaluate("JSON.stringify(violations)"))
+        wink.run("listen-stop")
+
+        # Reader: its own page is read, and marked; Reader going stops it.
+        wink.run(f"navigate {web}/article")
+        wink.wait("(an article again)", lambda s: loaded("The Quiet Harbour | Tidewater Journal")(s) and reader_mode(s) == "available")
+        wink.run("menu-pick View | Show Reader")
+        wink.wait("(Reader)", lambda s: reader_mode(s) == "on")
+        wink.run("listen")
+        state = wink.wait("in Reader, Reader's page is read", lambda s: heard(s)["phase"] == "speaking" and heard(s)["reader"] == "true",
+                          timeout=20)
+        check("its title, then the article", heard(state)["sentences"][:2] == ["The Quiet Harbour", "The harbour wakes before the town does."],
+              heard(state)["sentences"][:2])
+        wink.wait("and marked there", lambda s: (m := reader_marks())[0] and m[0] == heard(s)["said"], timeout=10)
+        wink.run("menu-pick View | Hide Reader")
+        wink.wait("Reader closed, it stops", phase("idle"))
+        wink.run("listen")
+        wink.wait("(the page read)", lambda s: heard(s)["phase"] == "speaking" and heard(s)["reader"] == "false", timeout=20)
+        wink.run("menu-pick View | Show Reader")
+        wink.wait("Reader opened over the page being read, it stops", lambda s: heard(s)["phase"] == "idle" and reader_mode(s) == "on")
+        wink.run("menu-pick View | Hide Reader")
+        wink.wait("(Reader closed)", lambda s: reader_mode(s) == "available")
+
+        # It stops when its page goes: another page, the tab closed or asleep. One page is read at a time.
+        wink.run("listen")
+        wink.wait("(reading)", phase("speaking"), timeout=20)
+        wink.run(f"navigate {web}/page/alpha")
+        wink.wait("another page in its tab stops it", lambda s: heard(s)["phase"] == "idle" and loaded("Page alpha")(s))
+        wink.run(f"navigate {web}/article")
+        wink.wait("(the article)", loaded("The Quiet Harbour | Tidewater Journal"))
+        wink.run("listen")
+        wink.wait("(reading it)", phase("speaking"), timeout=20)
+        wink.run(f"open {web}/listen/long")
+        state = wink.wait("another tab in front: it reads on", lambda s: loaded("Long listen")(s) and heard(s)["phase"] == "speaking"
+                          and heard(s)["tab"] == "The Quiet Harbour | Tidewater Journal")
+        check("with no player over the other tab", bar(state) == "-", bar(state))
+        row = named("The Quiet Harbour | Tidewater Journal", controls())
+        check("and its tab says it's being read", row and 'value="Reading aloud"' in row[0], row)
+        check("the menu offers to read this one instead", items() == ["Listen to Page", "Pause Listening"], items())
+        wink.run("listen")
+        wink.wait("one page at a time: reading this one stops the other", lambda s: heard(s)["phase"] == "speaking"
+                  and heard(s)["tab"] == "Long listen", timeout=20)
+        wink.run("select-title The Quiet Harbour | Tidewater Journal")
+        wink.wait("(back to the article)", lambda s: active(s) == "The Quiet Harbour | Tidewater Journal")
+        check("its marks gone from the other page", marks() == [None, None], marks())
+        wink.run("select-title Long listen")
+        wink.wait("(and to the long page)", lambda s: active(s) == "Long listen" and bar(s) != "-")
+        wink.run("close")
+        wink.wait("its tab closed, it stops", lambda s: heard(s)["phase"] == "idle" and "Long listen" not in titles(s))
+        wink.run(f"open {web}/listen/long")
+        wink.wait("(a long page again)", loaded("Long listen"))
+        wink.run("listen")
+        wink.wait("(reading)", phase("speaking"), timeout=20)
+        wink.run("select-title The Quiet Harbour | Tidewater Journal")
+        wink.wait("(the article in front)", lambda s: active(s) == "The Quiet Harbour | Tidewater Journal")
+        answer = wink.output("ax-do Long listen | Pause Listening", "axdo.txt")
+        wink.wait("the Pause Listening of a tab behind pauses it", lambda s: heard(s)["phase"] == "paused" and answer == "done=true")
+        wink.output("ax-do Long listen | Resume Listening", "axdo.txt")
+        wink.wait("(and Resume Listening goes on)", phase("speaking"))
+        wink.run("sleep-keep Long listen")
+        wink.wait("its tab put to sleep, it stops", phase("idle"), timeout=15)
+    finally:
+        wink.run("listen-stop", "listen-rate off", "listen-speed 1")
+        for title in ("Long listen",):
+            if title in titles(wink.state()):
+                wink.run(f"select-title {title}")
+                wink.wait(f"({title} in front)", lambda s, t=title: active(s) == t)
+                wink.run("close")
+    state = wink.wait("(stopped)", phase("idle"))
+    check("done, it holds no tab", heard(state)["tab"] == "" and heard(state)["sentences"] == [], lines(state, "listening ")[0][:120])
+
+
+@section
+def picture_in_picture(wink, web, secure):
+    """Picture in picture: a video's right-click menu, a stream's too, floats the video clicked in a window of
+    its own (Exit Picture in Picture brings it back), at any zoom and from a frame; View › Enter Picture in
+    Picture floats the page's playing video, and says when there is none or its page keeps it in; leaving
+    the page ends it; a test copy keeps that window out of sight; and pages aren't offered a picture-in-
+    picture window of their own HTML (in this engine a blank tab, its request never answered)."""
+    closing = ["-", "View Page Source", "Inspect"]
+
+    def loaded(title):
+        return lambda s: active(s) == title and "loading=false" in front(s)
+
+    def floating(state):  # the engine's floating window, as the state lists it
+        return [line for line in lines(state, "window ") if "class=NativeWidgetMac" in line and "title=Picture in Picture" in line]
+
+    def floats(state):
+        return any("visible=true" in line for line in floating(state))
+
+    def floated(where="document"):
+        return wink.evaluate(f"String({where}.pictureInPictureElement && {where}.pictureInPictureElement.id)")
+
+    def menu(target):
+        return wink.output("context-menu " + target, "menu.txt").splitlines()
+
+    def notice(state):
+        found = lines(window(state), "zoom chip=")
+        return found[0].split(" notice=", 1)[1].split(" kept=", 1)[0] if found else "?"
+
+    def tabs(state):
+        return len(lines(window(state), "tab "))
+
+    wink.run(f"navigate {web}/page/pip")
+    state = wink.wait("(a page of this section's own)", loaded("Page pip"))
+    before = tabs(state)
+    check("pages aren't offered a picture-in-picture window of their own HTML",
+          wink.evaluate("'documentPictureInPicture' in window") == "ok 0")
+    # (b is small, so that the point clicked taken at the wrong zoom lands on none of them: the driver
+    # clicks 20 points in, at x 420, which is x 525 on the screen at 125%.)
+    wink.evaluate("document.body.insertAdjacentHTML('beforeend', '"
+                  "<video id=a width=320 height=180 playsinline style=\"position: absolute; left: 0; top: 0\"></video>"
+                  "<video id=b width=100 height=60 playsinline style=\"position: absolute; left: 400px; top: 0\"></video>"
+                  "<video id=off width=320 height=180 playsinline disablepictureinpicture"
+                  " style=\"position: absolute; left: 0; top: 300px\"></video>'); 1")
+    playing = wink.evaluate(PLAYING_STREAMS)
+    check("(the page's three videos play)", playing == "ok playing", playing)
+
+    offered = menu("#b")
+    check("a stream's right-click menu: its controls' items, Enter Picture in Picture (nothing to open, download or copy)",
+          offered == ["Pause", "Show Controls", "Enter Full Screen", "Enter Picture in Picture"] + closing, offered)
+    refused = menu("#off")
+    check("a video whose page turned picture in picture off isn't offered it", "Enter Picture in Picture" not in refused, refused)
+
+    wink.output("context-menu #b | Enter Picture in Picture", "menu.txt")
+    state = wink.wait("Enter Picture in Picture floats the video clicked (the second of two) in a window of its own",
+                      lambda s: floats(s) and floated() == "ok b")
+    check("...which a test copy keeps out of sight", all("alpha=0.0" in line for line in floating(state)), floating(state))
+    offered = menu("#b")
+    check("its right-click menu then offers Exit Picture in Picture",
+          "Exit Picture in Picture" in offered and "Enter Picture in Picture" not in offered, offered)
+    wink.output("context-menu #b | Exit Picture in Picture", "menu.txt")
+    wink.wait("Exit Picture in Picture puts it back in the page", lambda s: not floats(s) and floated() == "ok null")
+
+    wink.run("menu-pick View | Zoom In")
+    wink.run("menu-pick View | Zoom In")
+    wink.wait("(the page zoomed in two steps)", lambda s: "zoom=125" in front(s))
+    wink.output("context-menu #b | Enter Picture in Picture", "menu.txt")
+    wink.wait("zoomed in, it's still the video clicked", lambda s: floats(s) and floated() == "ok b")
+    wink.evaluate("document.exitPictureInPicture().then(() => 1)")
+    wink.wait("(back in the page)", lambda s: not floats(s))
+    wink.run("menu-pick View | Actual Size")
+    wink.wait("(the page at actual size again)", lambda s: "zoom=100" in front(s))
+
+    wink.run("menu-pick View | Enter Picture in Picture")
+    wink.wait("View › Enter Picture in Picture floats the page's playing video", lambda s: floats(s) and floated() == "ok a")
+    wink.run(f"navigate {web}/page/after-pip")
+    state = wink.wait("leaving the page ends it", lambda s: loaded("Page after-pip")(s) and not floats(s))
+    wink.run("menu-pick View | Enter Picture in Picture")
+    wink.wait("on a page with no video, it says so", lambda s: notice(s) == "No video here to show in Picture in Picture")
+
+    wink.run(f"navigate {web}/page/pip-off")
+    wink.wait("(a page whose one video keeps itself in)", loaded("Page pip-off"))
+    wink.evaluate("document.body.insertAdjacentHTML('beforeend', "
+                  "'<video id=kept width=320 height=180 playsinline disablepictureinpicture></video>'); 1")
+    playing = wink.evaluate(PLAYING_STREAMS)
+    check("(its video plays)", playing == "ok playing", playing)
+    wink.run("menu-pick View | Enter Picture in Picture")
+    wink.wait("for a video whose page keeps it in, it says that",
+              lambda s: notice(s) == "This video’s page keeps it out of Picture in Picture")
+    check("...and it stays in the page", floated() == "ok null" and not floats(wink.state()))
+
+    wink.run(f"navigate {web}/page/pip-frame")
+    wink.wait("(a page with a video in a frame)", loaded("Page pip-frame"))
+    wink.evaluate("document.body.insertAdjacentHTML('beforeend', '<iframe id=frame src=\"/pip-video\" width=320 height=180"
+                  " style=\"border: 0\"></iframe>'); 1")
+    inner = "document.querySelector('#frame').contentDocument"
+    wink.wait("(the frame's video plays)",
+              lambda s: wink.evaluate(f"{inner} && {inner}.querySelector('video') && !{inner}.querySelector('video').paused"
+                                      f" && {inner}.querySelector('video').readyState > 1") == "ok 1")
+    offered = menu("#frame")
+    check("a video in a frame is offered it too", "Enter Picture in Picture" in offered, offered)
+    wink.output("context-menu #frame | Enter Picture in Picture", "menu.txt")
+    wink.wait("...and floats from there", lambda s: floats(s) and floated(inner) == "ok v")
+    wink.output("context-menu #frame | Exit Picture in Picture", "menu.txt")
+    wink.wait("...and comes back", lambda s: not floats(s) and floated(inner) == "ok null")
+    check("no tab was opened along the way", tabs(wink.state()) == before, (before, tabs(wink.state())))
+
+
+@section
+def media_menu(wink, web, secure):
+    """A video's or a sound's right-click menu does what its own controls do, for one whose page hid them or
+    gave it none, as in Safari: Play or Pause, Mute or Unmute (when it has sound), Loop (not for a live
+    stream), Show Controls (a video's: a sound's player without them would vanish, as in Chrome), and a
+    video's Enter or Exit Full Screen; to the player clicked, of two with the same file, at any zoom, and in
+    a frame; nothing of the kind for one that failed to load."""
+    closing = ["-", "View Page Source", "Inspect"]
+    sound_file = ["-", "Open Audio in New Tab", "Download Audio", "Copy Audio Address"]
+
+    def loaded(title):
+        return lambda s: active(s) == title and "loading=false" in front(s)
+
+    def menu(target):
+        return wink.output("context-menu " + target, "menu.txt").splitlines()
+
+    def choose(target, item):
+        wink.output(f"context-menu {target} | {item}", "menu.txt")
+
+    def player(name, where="document"):  # playing or paused, and muted, loop, controls when so
+        answer = wink.evaluate(f"(e => (e.paused ? 'paused' : 'playing') + (e.muted ? ',muted' : '')"
+                               f" + (e.loop ? ',loop' : '') + (e.controls ? ',controls' : ''))"
+                               f"({where}.getElementById('{name}'))")
+        return answer[3:] if answer.startswith("ok ") else answer
+
+    def fullscreen(state):  # the window's page full screen, and the page's element in it
+        head = window(state).splitlines()[:1]
+        shown = head[0].split(" fullscreen=", 1)[1].split()[0] if head else "?"
+        return shown, wink.evaluate("String(document.fullscreenElement && document.fullscreenElement.id)")
+
+    wink.run(f"navigate {web}/page/media")
+    wink.wait("(a page of this section's own)", loaded("Page media"))
+    wink.evaluate("document.body.insertAdjacentHTML('beforeend', "
+                  "'<p><video id=film width=320 height=180 playsinline></video></p>'); 1")
+    playing = wink.evaluate(PLAYING_STREAMS)
+    check("(its video plays a stream)", playing == "ok playing", playing)
+    wink.evaluate("document.body.insertAdjacentHTML('beforeend', '<p><audio id=one controls src=\"/silence.wav\"></audio></p>"
+                  "<p><audio id=two controls src=\"/silence.wav\"></audio></p>"
+                  "<p><video id=broken width=160 height=90 src=\"/missing.mp4\"></video></p>'); 1")
+    wink.wait("(two players of one sound, ready; a video whose file is missing)", lambda s: wink.evaluate(
+        "document.querySelector('#one').readyState > 0 && document.querySelector('#two').readyState > 0"
+        " && !!document.querySelector('#broken').error") == "ok 1")
+
+    offered = menu("#two")
+    check("a sound's player: Play, Mute, Loop, then its file's own items (no Show Controls: without them it would "
+          "vanish)", offered == ["Play", "Mute", "Loop"] + sound_file + closing, offered)
+    choose("#two", "Play")
+    wink.wait("Play plays the player clicked, of two with the same file", lambda s: player("two") == "playing,controls")
+    check("...and not the other", player("one") == "paused,controls", player("one"))
+    offered = menu("#two")
+    check("playing, it offers Pause", offered[:1] == ["Pause"], offered)
+    choose("#two", "Mute")
+    wink.wait("Mute mutes it", lambda s: player("two") == "playing,muted,controls")
+    offered = menu("#two")
+    check("...and its menu then offers Unmute", offered[:2] == ["Pause", "Unmute"], offered)
+    choose("#two", "Unmute")
+    wink.wait("Unmute brings its sound back", lambda s: player("two") == "playing,controls")
+    choose("#two", "Loop")
+    wink.wait("Loop has it start again at its end", lambda s: player("two") == "playing,loop,controls")
+    offered = menu("#two")
+    check("...and its menu then marks Loop", offered[:3] == ["Pause", "Mute", "Loop \u2713"], offered)
+    choose("#two", "Loop")
+    wink.wait("chosen again, Loop is off", lambda s: player("two") == "playing,controls")
+    choose("#two", "Pause")
+    wink.wait("Pause pauses it", lambda s: player("two") == "paused,controls")
+    check("(the other untouched all along)", player("one") == "paused,controls", player("one"))
+
+    offered = menu("#film")
+    check("a playing stream: Pause, Show Controls, Enter Full Screen (no Mute: it has no sound; no Loop: a live "
+          "stream can't)", offered == ["Pause", "Show Controls", "Enter Full Screen", "Enter Picture in Picture"]
+          + closing, offered)
+    choose("#film", "Show Controls")
+    wink.wait("Show Controls gives a video whose page left them out its controls",
+              lambda s: player("film") == "playing,muted,controls")
+    offered = menu("#film")
+    check("...and its menu then marks Show Controls", offered[:2] == ["Pause", "Show Controls \u2713"], offered)
+    choose("#film", "Show Controls")
+    wink.wait("chosen again, they go", lambda s: player("film") == "playing,muted")
+    choose("#film", "Enter Full Screen")
+    wink.wait("Enter Full Screen puts the video clicked in full screen", lambda s: fullscreen(s) == ("true", "ok film"))
+    offered = menu("#film")
+    check("in full screen it offers Exit Full Screen (and no Show Controls, as in Chrome)",
+          offered == ["Pause", "Exit Full Screen", "Enter Picture in Picture"] + closing, offered)
+    choose("#film", "Exit Full Screen")
+    wink.wait("Exit Full Screen leaves it", lambda s: fullscreen(s) == ("false", "ok null"))
+    choose("#film", "Pause")
+    wink.wait("Pause pauses a stream too", lambda s: player("film") == "paused,muted")
+    choose("#film", "Play")
+    wink.wait("...and Play plays it again", lambda s: player("film") == "playing,muted")
+
+    offered = menu("#broken")
+    check("a video whose file failed to load: nothing to play, only its address", offered == [
+        "Open Video in New Tab", "Download Video", "Copy Video Address"] + closing, offered)
+
+    wink.run("menu-pick View | Zoom In")
+    wink.run("menu-pick View | Zoom In")
+    wink.wait("(the page zoomed in two steps)", lambda s: "zoom=125" in front(s))
+    choose("#one", "Play")
+    wink.wait("zoomed in, Play still plays the player clicked", lambda s: player("one") == "playing,controls")
+    check("...and only that one", player("two") == "paused,controls", player("two"))
+    choose("#one", "Pause")
+    wink.wait("(paused again)", lambda s: player("one") == "paused,controls")
+    wink.run("menu-pick View | Actual Size")
+    wink.wait("(the page at actual size again)", lambda s: "zoom=100" in front(s))
+
+    wink.evaluate("document.body.insertAdjacentHTML('beforeend', '<iframe id=frame src=\"/pip-video\" width=320 height=180"
+                  " style=\"border: 0\"></iframe>'); 1")
+    inner = "document.querySelector('#frame').contentDocument"
+    wink.wait("(a frame whose video plays)",
+              lambda s: wink.evaluate(f"{inner} && {inner}.querySelector('video') && !{inner}.querySelector('video').paused"
+                                      f" && {inner}.querySelector('video').readyState > 1") == "ok 1")
+    offered = menu("#frame")
+    check("a video in a frame has the same items", offered[:3] == ["Pause", "Show Controls", "Enter Full Screen"], offered)
+    choose("#frame", "Pause")
+    wink.wait("...and Pause pauses it there", lambda s: player("v", inner) == "paused,muted")
+
+
+@section
+def now_playing(wink, web, secure):
+    """A hidden Wink (this test copy, or an agent's own browser) keeps out of the Mac's Now Playing and media
+    keys while its page plays sound, so the play/pause key stays with whoever is at the Mac. (An everyday
+    Wink keeps the engine's: a tab's sound shows in Now Playing, with the page's title, artist and album.)"""
+    def loaded(title):
+        return lambda s: active(s) == title and "loading=false" in front(s)
+
+    wink.run(f"navigate {web}/page/sound")
+    wink.wait("(a page of this section's own)", loaded("Page sound"))
+    wink.evaluate("document.body.insertAdjacentHTML('beforeend', '<audio id=s src=\"/silence.wav\" loop></audio>');"
+                  " navigator.mediaSession.metadata = new MediaMetadata({title: 'Quiet Song', artist: 'The Testers'}); 1")
+    wink.run("gesture document.querySelector('#s').play()")
+    wink.wait("(its sound plays: ten seconds of silence, heard by no one)",
+              lambda s: wink.evaluate("(a => !a.paused && a.currentTime > 0.5)(document.querySelector('#s'))") == "ok 1")
+    told = wink.output("now-playing", "playing.txt").splitlines()
+    check("the Mac's Now Playing isn't told of it: no title, no artist, no state", told == ["state=0"], told)
+    wink.evaluate("document.querySelector('#s').pause(); 1")
+
+
+@section
+def autoplay(wink, web, secure):
+    """A page can't play sound by itself before it's clicked, as in Safari and Chrome (its own play() is
+    refused), though muted video plays; once clicked, it may."""
+    def loaded(title):
+        return lambda s: active(s) == title and "loading=false" in front(s)
+
+    def heard(name):
+        return wink.evaluate(f"(e => e.paused ? 'paused' : 'playing')(document.getElementById('{name}'))")
+
+    wink.run(f"navigate {web}/autoplay")
+    wink.wait("(a page that tries to play sound by itself: silence, heard by no one)", loaded("Autoplay"))
+    wink.wait("(its muted video plays by itself)", lambda s: heard("quiet") == "ok playing")
+    check("its sound that would play by itself doesn't", heard("sound") == "ok paused", heard("sound"))
+    wink.wait("its own play() for sound is refused", lambda s: wink.evaluate("window.tried") == "ok NotAllowedError")
+    wink.run("gesture 1")
+    played = wink.evaluate("document.querySelector('#asked').play().then(() => 'played', e => e.name)")
+    check("once the page is clicked, it plays", played == "ok played", played)
+    wink.evaluate("document.querySelector('#asked').pause(); 1")
+
+
+
+@section
+def address_drag(wink, web, secure):
+    """At rest, a press on the address bar that moves takes the page's link along, as in Safari: its address, with
+    its title to name it by (a .webloc on the desktop, a link in Mail, Notes or Messages); a click still edits, the
+    whole address chosen. Only a web page's link goes. Never a real drag here: AppKit's would take the Mac's own
+    pointer along, so `address-drag` says what the drag would carry, and where the bar is."""
+    page = f"{web}/clutter"
+
+    def loaded(title):
+        return lambda s: active(s) == title and "loading=false" in front(s)
+
+    def carried():
+        return wink.output("address-drag", "drag.txt").splitlines()
+
+    def spot():
+        found = [line for line in carried() if line.startswith("bar=")]
+        return [int(n) for n in found[0].removeprefix("bar=").split()] if found else [0, 0]
+
+    def editing(state):
+        return "address editing=true" in address(state)
+
+    wink.run(f"new-window {page}")
+    wink.wait("a page", loaded("Clutter"))
+    got = carried()
+    check("a drag from the bar carries the page's link", f"public.url={page}" in got and f"public.utf8-plain-text={page}" in got, got)
+    check("with its title, which names it (a .webloc on the desktop is called that)", "public.url-name=Clutter" in got, got)
+    check("(and a card with its icon and title to show as it goes)",
+          any(line.startswith("image=") and line.endswith(" drawn=true") and int(line.split("=")[1].split("x")[1].split()[0]) == 28
+              for line in got), got)
+
+    x, y = spot()
+    check("(the bar is on screen)", x > 0 and y > 0, carried())
+    wink.run(f"click {x} {y}")
+    state = wink.wait("a click on the bar at rest still edits", editing)
+    check("the whole address chosen", f"text={page} " in address(state) and f"selection={{0, {len(page)}}}" in address(state),
+          address(state))
+    wink.run("address-key escape")
+    wink.wait("(back at rest)", lambda s: not editing(s))
+    wink.run(f"press {x} {y}")
+    time.sleep(0.5)
+    state = wink.state()
+    check("a press alone doesn't edit yet: it may still become a drag", not editing(state), address(state))
+    wink.run(f"release {x} {y}")
+    check("it edits as it ends", wink.wait("(edits)", editing))
+    wink.run("address-key escape")
+    wink.wait("(at rest again)", lambda s: not editing(s))
+    wink.run(f"press {x} {y}", f"drag {x + 1} {y + 1}", f"release {x + 1} {y + 1}")
+    check("a press that hardly moves is a click too", wink.wait("(edits)", editing))
+    wink.run("address-key escape")
+    wink.wait("(at rest)", lambda s: not editing(s))
+
+    dropped = wink.output(f"link-drop address-own url {page}", "drop.txt")
+    time.sleep(0.5)
+    state = wink.state()
+    check("dragged out and let go of on the bar again, it's no new page there: the bar doesn't take its own",
+          dropped.endswith("taken=false") and loaded("Clutter")(state) and "back=false" in front(state), (dropped, front(state)[:160]))
+
+    wink.run("new-window")
+    wink.wait("an empty tab", lambda s: "loading=false" in front(s) and wink.output("address-drag", "drag.txt").startswith("none"))
+    check("an empty tab has no link to give", carried()[0] == "none", carried())
+    wink.run("close-window")
+    wink.wait("(closed)", lambda s: loaded("Clutter")(s))
+
+    wink.run(f"private {page}")
+    wink.wait("the page in a private window", lambda s: "private=true" in s and loaded("Clutter")(s))
+    got = carried()
+    check("a private window's page goes along too, as in Safari: the drag is the person's own",
+          f"public.url={page}" in got and "public.url-name=Clutter" in got, got)
+    wink.run("close-window")
+    wink.wait("(closed)", lambda s: "private=true" not in s)
+    wink.run("close-window")
+
+
+@section
+def page_zoom(wink, web, secure):
+    """Settings › General › Page zoom, as Safari's and Chrome's: the zoom every site shows unless you zoomed it yourself.
+    Chromium takes it as Wink starts; until then Wink brings each page to it itself, and the sites it brings there keep
+    nothing of it once Wink has started again (they're at the engine's default by then)."""
+    port = web.rsplit(":", 1)[1]
+    one, two = (f"http://{host}:{port}" for host in HISTORY_HOSTS)
+    hand, open_before, fresh, private_site, after = (
+        f"http://pz-{name}.{host}:{port}/hv/{name}" for name, host in
+        (("hand", HISTORY_HOSTS[0]), ("open", HISTORY_HOSTS[0]), ("fresh", HISTORY_HOSTS[1]),
+         ("private", HISTORY_HOSTS[1]), ("after", HISTORY_HOSTS[1])))
+    level_125 = math.log(1.25) / math.log(1.2)
+
+    def count(state):
+        return state.count("browser window:")
+
+    def zoom_of(state, title):
+        found = [line for line in lines(window(state), "tab ") if f" title={title} owner=" in line]
+        return found[-1].split(" zoom=", 1)[1].split()[0] if found else "?"
+
+    def chip(state):
+        found = lines(window(state), "zoom chip=")
+        return found[0].split("zoom chip=", 1)[1].split(" notice=", 1)[0] if found else "?"
+
+    def kept(state):
+        """The sites the everyday profile keeps a zoom of their own for."""
+        found = lines(window(state), "zoom chip=")
+        listed = found[0].split(" kept=[", 1)[1].rsplit("]", 1)[0] if found else "?"
+        return [host for host in listed.split(",") if host.startswith("pz-")] if listed else []
+
+    def setting(state):
+        found = lines(state, "page-zoom setting=")
+        return tuple(part.split("=", 1)[1] for part in found[0].split()[1:3]) if found else ("?", "?")
+
+    def menu():
+        return [line for line in wink.output("menu View", "menubar.txt").splitlines() if "Zoom" in line or "Actual" in line]
+
+    def loaded(title):
+        return lambda s: active(s) == title and "loading=false" in front(s)
+
+    def ratio():
+        answer = wink.evaluate("devicePixelRatio")
+        return round(float(answer.removeprefix("ok ")), 2) if answer.startswith("ok ") else answer
+
+    before = count(wink.state())
+    wink.run(f"new-window {hand}")
+    state = wink.wait("(a window of this section's own)", lambda s: count(s) == before + 1 and loaded("History hand")(s))
+    check("(every site at 100% at first)", setting(state) == ("100", "100") and zoom_of(state, "History hand") == "100",
+          (setting(state), zoom_of(state, "History hand")))
+    # A site zoomed by hand first, and another open at the default.
+    wink.run("menu-pick View | Zoom In")
+    wink.wait("(a site zoomed by hand: 110%)", lambda s: zoom_of(s, "History hand") == "110")
+    wink.run(f"open {open_before}")
+    wink.wait("(another site, at 100%)", lambda s: loaded("History open")(s) and zoom_of(s, "History open") == "100")
+    base = ratio()  # (the screen's own pixels to a point: 2 on a Retina screen)
+
+    wink.run("page-zoom 125")
+    state = wink.wait("Settings › Page zoom 125%: a page already open follows at once",
+                      lambda s: zoom_of(s, "History open") == "125")
+    check("...drawn a quarter bigger", ratio() == round(base * 1.25, 2), (ratio(), base))
+    check("...and the bar shows no zoom, since that's the default", chip(state) == "-", chip(state))
+    check("...nor can Actual Size, which goes back to the default, be chosen",
+          menu() == ["Actual Size (off)", "Zoom In", "Zoom Out"], menu())
+    check("a site zoomed by hand keeps its own zoom", zoom_of(state, "History hand") == "110", zoom_of(state, "History hand"))
+    kept_default = json.loads(wink.output("engine-pref partition.default_zoom_level", "pref.txt") or "{}")
+    check("the profile keeps it for the engine, which takes it as Wink next starts",
+          abs(kept_default.get("x", 0) - level_125) < 0.001 and setting(state) == ("125", "100"), (kept_default, setting(state)))
+
+    wink.run(f"open {fresh}")
+    state = wink.wait("a site shown for the first time since is at the default too",
+                      lambda s: loaded("History fresh")(s) and zoom_of(s, "History fresh") == "125")
+    check("(with no zoom in the bar)", chip(state) == "-", chip(state))
+    wink.run("menu-pick View | Zoom In")
+    wink.wait("zoomed by hand from there, a step bigger (150%), and the bar says so",
+              lambda s: zoom_of(s, "History fresh") == "150" and chip(s).startswith("150% at="))
+    check("(now Actual Size can be chosen)", menu() == ["Actual Size", "Zoom In", "Zoom Out"], menu())
+    wink.run("menu-pick View | Actual Size")
+    wink.wait("View › Actual Size goes back to the default (125%), not to 100%",
+              lambda s: zoom_of(s, "History fresh") == "125" and chip(s) == "-")
+
+    wink.run(f"private {private_site}")
+    state = wink.wait("a private window follows too", lambda s: "private=true" in s and loaded("History private")(s))
+    check("(at 125%)", zoom_of(state, "History private") == "125", zoom_of(state, "History private"))
+    wink.run("close-window")
+    wink.wait("(the private window closed)", lambda s: "private=true" not in s)
+
+    # Wink starts again: the engine holds the default itself.
+    wink.relaunch()
+    wink.run(f"new-window {after}")
+    state = wink.wait("(after Wink starts again, a site never shown)", loaded("History after"))
+    check("after Wink starts again, the engine holds the default itself",
+          setting(state) == ("125", "125") and zoom_of(state, "History after") == "125", (setting(state), zoom_of(state, "History after")))
+    check("...and of this section's sites, only the one zoomed by hand keeps a zoom of its own",
+          kept(state) == ["pz-hand.wink-history-one.test"], kept(state))
+    wink.run(f"navigate {hand}")
+    wink.wait("(the site zoomed by hand)", loaded("History hand"))
+    state = wink.wait("...still at its own 110%", lambda s: zoom_of(s, "History hand") == "110")
+
+    # Back to 100%: pages follow at once, and from the next start the engine's default is 100% again.
+    wink.run("menu-pick View | Actual Size")
+    wink.wait("(the site zoomed by hand, back to the default)", lambda s: zoom_of(s, "History hand") == "125")
+    wink.run(f"navigate {after}")
+    wink.wait("(a site at the default)", loaded("History after"))
+    wink.run("page-zoom 100")
+    state = wink.wait("Settings › Page zoom back to 100%: the page follows at once",
+                      lambda s: zoom_of(s, "History after") == "100" and chip(s) == "-")
+    check("...drawn at its size", ratio() == base, (ratio(), base))
+    wink.relaunch()
+    wink.run(f"new-window {fresh}")
+    state = wink.wait("(Wink started again)", loaded("History fresh"))
+    check("from the next start the engine's default is 100% again, and no site keeps a zoom from this section",
+          setting(state) == ("100", "100") and zoom_of(state, "History fresh") == "100" and kept(state) == [],
+          (setting(state), zoom_of(state, "History fresh"), kept(state)))
+    while count(wink.state()) > before:
+        n = count(wink.state())
+        wink.run("close-window")
+        wink.wait("(this section's windows closed)", lambda s, n=n: count(s) < n)
+
+
+@section
+def page_translation(wink, web, secure):
+    """Translate Page, as Safari's and Chrome's: a page in a language you don't read is offered in yours (the bar's
+    button, View › Translate to …), translated on the Mac where its words are, links and bold words keeping theirs,
+    what comes later as it comes, and put back with Show Original. The tab goes on translating that language."""
+    status = wink.output("translate-status es en", "translate.txt")
+    if status != "installed":  # (a Mac without macOS 26.4, or without Spanish and English downloaded: a runner's)
+        check(f"(Translate Page needs Spanish and English on this Mac: {status}; not tried here)", True)
+        return
+
+    # How translated words go back to the page's pieces of text, whatever a translation makes of them.
+    def align(runs, pieces, source=None, target=None):
+        value = {"runs": runs, "pieces": pieces}
+        if target:
+            value.update(source=source, target=target)
+        return json.loads(wink.output("translate-align " + json.dumps(value), "translate.txt"))
+    plain, styled, kept = False, True, True
+    given = align([[0, "I ", False], [2, "read ", False], [1, "the book ", False], [2, "you ", False],
+                   [3, "recommended ", False], [2, "to me ", False], [0, "yesterday", False], [4, ".", False]],
+                  [[0, False, plain], [1, False, styled], [2, False, plain], [3, False, styled], [4, False, plain]])
+    check("words a translation moves go to the plain words around a link, in the order they read",
+          given == ["I read ", "the book", " you ", "recommended", " to me yesterday."], given)
+    given = align([[5, "Run ", False], [6, "npm install", True], [None, " ", False], [7, "and then restart the server.", False]],
+                  [[5, False, plain], [6, kept, plain], [7, False, plain]])
+    check("code stays as it is, and the words after it after it", given == ["Run ", None, " and then restart the server."], given)
+    given = align([[None, "Hello world", False]], [[0, False, plain], [1, False, styled]])
+    check("words the translation doesn't place go to plain words, not into a link", given == ["Hello world", ""], given)
+    given = align([[0, "Feral cats are a ", False], [2, "harmful ", False], [1, "pest ", False], [2, "to the environment.", False]],
+                  [[0, False, plain], [1, False, styled], [2, False, plain]])
+    check("a link keeps its own words when the translation puts others' before them (una plaga perjudicial: a harmful pest)",
+          given == ["Feral cats are a harmful ", "pest", " to the environment."], given)
+    given = align([[0, "The domestic cat ", False], [1, "(", False], [2, "Felis catus),[", False], [5, "1", False], [6, "] ", False],
+                   [7, "commonly called a cat.", False]],
+                  [[0, False, plain, "El gato doméstico"], [1, False, plain, " ("], [2, False, styled, "Felis catus"],
+                   [3, False, plain, "),"], [4, False, styled, "["], [5, False, styled, "1"], [6, False, styled, "]"],
+                   [7, False, plain, " llamado comúnmente gato."]])
+    check("brackets and commas a translation glues onto the words before them go back to their own place (not into italics)",
+          given == ["The domestic cat ", "(", "Felis catus", "),", "[", "1", "]", " commonly called a cat."], given)
+    given = align([[0, "See ", False], [2, "[note", False], [3, "]", False]],
+                  [[0, False, plain, "Ver "], [1, False, styled, "["], [2, False, styled, "nota"], [3, False, styled, "]"]])
+    check("...and onto the words after them", given == ["See ", "[", "note", "]"], given)
+    given = align([[0, "economy", False]], [[0, False, styled, "Wirtschaft"]], "de", "en")
+    check("a menu's label keeps its capital letter (Wirtschaft: economy, as the framework has it)", given == ["Economy"], given)
+    given = align([[0, "économie", False]], [[0, False, styled, "Wirtschaft"]], "de", "fr")
+    check("(in any language)", given == ["Économie"], given)
+    given = align([[0, "to edit", False]], [[0, False, styled, "Editar"]], "es", "en")
+    check("...and a one-word label in the infinitive reads as one in English (Editar: Edit, not to edit)", given == ["Edit"], given)
+    given = align([[0, "To look for", False]], [[0, False, plain, "Buscar"]], "es", "en")
+    check("(a verb and its words)", given == ["Look for"], given)
+    given = align([[0, "to read the article", False]], [[0, False, plain, "Leer el artículo"]], "es", "en")
+    check("(longer words keep theirs)", given == ["To read the article"], given)
+    given = align([[0, "40 cities protest", False]], [[0, False, plain, "40 Städte protestieren"]], "de", "en")
+    check("(a block that starts with a number stays as it is)", given == ["40 cities protest"], given)
+    given = align([[0, "iPhone sales fall", False]], [[0, False, plain, "Ventas del iPhone caen"]], "es", "en")
+    check("(and a word with capitals of its own)", given == ["iPhone sales fall"], given)
+    given = align([[0, "economy", False]], [[0, False, styled, "経済"]], "ja", "en")
+    check("(from a language without capital letters too)", given == ["Economy"], given)
+    given = align([[0, "www.example.com", False]], [[0, False, plain, "ウェブサイト"]], "ja", "en")
+    check("(but not an address)", given == ["www.example.com"], given)
+    given = align([[0, "(", False], [1, "see note", False], [2, ")", False]],
+                  [[0, False, plain, "("], [1, False, styled, "Ver nota"], [2, False, plain, ")"]], "es", "en")
+    check("(the first words after a bracket)", given == ["(", "See note", ")"], given)
+
+    def button(state):
+        found = lines(window(state), "translate button=")
+        return found[0].split("translate button=", 1)[1] if found else "?"
+
+    def chip(state):  # the bar's button: its help and where it is, or "-"
+        return button(state).split(" tab=", 1)[0]
+
+    def offer(state):  # what the page in front can do: "none", "offered es>en"…
+        return button(state).split(" tab=", 1)[1].split(" keeps=", 1)[0] if " tab=" in button(state) else "?"
+
+    def keeps(state):
+        return button(state).split(" keeps=", 1)[1].split(" download=", 1)[0] if " keeps=" in button(state) else "?"
+
+    def requests(state):  # how many requests the Translation framework had for the page
+        return int(button(state).split(" requests=", 1)[1].split()[0]) if " requests=" in button(state) else -1
+
+    def at(path):  # the page at that address, loaded (in a tab that translates as it goes, its title changes)
+        return lambda s: "loading=false" in front(s) and wink.evaluate("location.pathname") == f"ok {path}"
+
+    def attribute(element, name):
+        answer = wink.evaluate(f"document.getElementById('{element}').getAttribute('{name}')")
+        return answer.removeprefix("ok ") if answer.startswith("ok ") else answer
+
+    def loaded(title):
+        return lambda s: active(s) == title and "loading=false" in front(s)
+
+    def menu():
+        return [line for line in wink.output("menu View", "menubar.txt").splitlines() if "Transl" in line or "Original" in line]
+
+    def text(element, html=False):
+        answer = wink.evaluate(f"document.getElementById('{element}').{'innerHTML' if html else 'textContent'}")
+        return answer.removeprefix("ok ") if answer.startswith("ok ") else answer
+
+    def click_chip(state):
+        at = chip(state).split(" at=", 1)[1].split(",")
+        wink.run(f"click {at[0]} {at[1]}")
+
+    wink.run("translate-languages en")  # (the languages this copy takes you to read)
+    before = len(lines(wink.state(), "browser window:"))
+    wink.run(f"new-window {web}/tr/es")
+    wink.wait("(a page in Spanish)", lambda s: len(lines(s, "browser window:")) == before + 1 and loaded("Página española")(s))
+    state = wink.wait("a page in a language you don't read is offered in yours", lambda s: offer(s) == "offered es>en", timeout=10)
+    check("...with a button in the bar that says so",
+          chip(state).startswith("This page is in Spanish. Click to translate it to English at="), chip(state))
+    check("...and View › Translate to English", menu() == ["Translate to English"], menu())
+
+    original_two = text("two", html=True)
+    click_chip(state)
+    state = wink.wait("a click on it translates the page, on the Mac", lambda s: offer(s) == "translated es>en", timeout=60)
+    check("(and the click doesn't start editing the address)", "address editing=false" in window(state),
+          lines(window(state), "address editing="))
+    check("...where its words are", "cat" in text("one").lower() and "gato" not in text("one"), text("one"))
+    check("(headings and lists too)", "cat" in text("heading").lower() and "apples" in text("list").lower(),
+          (text("heading"), text("list")))
+    link, bold, two = text("book"), text("bold"), text("two")
+    check("a link keeps its own words, translated, and goes where it went",
+          link.strip() and "libro" not in link and wink.evaluate("document.getElementById('book').getAttribute('href')") == "ok /tr/libro",
+          (link, text("two", html=True)))
+    check("...and a bold word its own", bold.strip() and bold != "recomendaste", (bold, text("two", html=True)))
+    check("...in a sentence that reads in its order", "book" in two and two.index(link.strip()) < two.index(bold.strip())
+          and not any(word in two for word in ("Ayer", "leí", "semana")), two)
+    check("code stays as it is", text("cmd") == "npm install" and "server" in text("run"), text("run", html=True))
+    check('words a page marks translate="no" or notranslate stay as they are',
+          text("keep") == "Bienvenidos a la casa de Juan" and text("note") == "Hasta luego, amigos míos", (text("keep"), text("note")))
+    check("what's typed in a field isn't touched", wink.evaluate("document.getElementById('field').value") == "ok Hola, ¿cómo estás?",
+          wink.evaluate("document.getElementById('field').value"))
+    check("(numbers stay in their place)", "3" in text("count") and "brothers" in text("count").lower(), text("count"))
+    state = wink.wait("the tab's name is translated too", lambda s: "page" in active(s).lower() and "Página" not in active(s))
+    recent = wink.output("menu History", "menubar.txt")
+    check("...but History keeps the page's own", "Página española" in recent and active(state) not in recent, recent)
+    check("the button says it's translated", chip(state).startswith("Translated from Spanish. Click to show the original"), chip(state))
+    check("...and the menu offers the original", menu() == ["Show Original"], menu())
+
+    wink.run("eval later()")
+    wink.wait("what the page shows later is translated as it comes", lambda s: "library" in text("later").lower(), timeout=10)
+    wink.run("eval change()")
+    wink.wait("...and words the page changes itself", lambda s: "dog" in text("one").lower(), timeout=10)
+
+    wink.run("menu-pick View | Show Original")
+    state = wink.wait("Show Original puts the page's words back", lambda s: offer(s) == "offered es>en" and text("heading") == "El gato duerme en el sofá")
+    check("...links and all, as they were", text("two", html=True) == original_two, (text("two", html=True), original_two))
+    wink.wait("...and the tab's name", lambda s: active(s) == "Página española")
+    check("...what it showed later too", text("later") == "La biblioteca abre a las nueve de la mañana.", text("later"))
+    check("...but the words the page changed itself are the page's", text("one") == "El perro come en la cocina.", text("one"))
+    check("(and the bar offers to translate it again)", chip(state).startswith("This page is in Spanish."), chip(state))
+    wink.run("eval later()")
+    time.sleep(2)
+    check("(after which nothing more is translated)", wink.evaluate("document.querySelectorAll('#later')[1].textContent")
+          == "ok La biblioteca abre a las nueve de la mañana.", wink.evaluate("document.querySelectorAll('#later')[1].textContent"))
+
+    # The tab goes on translating Spanish, until Show Original.
+    wink.run("menu-pick View | Translate to English")
+    wink.wait("(translated again)", lambda s: offer(s) == "translated es>en", timeout=60)
+    wink.run(f"navigate {web}/tr/es2")
+    wink.wait("(another page in Spanish, in that tab)", at("/tr/es2"))
+    state = wink.wait("the tab translates the next page in that language by itself, as Chrome does",
+                      lambda s: offer(s) == "translated es>en" and "children" in text("one").lower(), timeout=60)
+    wink.run(f"navigate {web}/tr/en")
+    state = wink.wait("a page in a language you read is offered nothing", lambda s: loaded("English page")(s) and offer(s) == "none")
+    time.sleep(2.5)  # (its second look)
+    state = wink.state()
+    check("...no button, and the menu's item can't be chosen", chip(state) == "-" and menu() == ["Translate Page (off)"],
+          (chip(state), menu()))
+    check("(but the tab still translates Spanish)", keeps(state) == "es", keeps(state))
+    wink.run(f"navigate {web}/tr/mislabeled")
+    wink.wait("a page that says it's English but is written in Spanish is taken by its words",
+              lambda s: at("/tr/mislabeled")(s) and offer(s) == "translated es>en", timeout=60)
+    wink.run("menu-pick View | Show Original")
+    wink.wait("(Show Original)", lambda s: offer(s) == "offered es>en" and keeps(s) == "-")
+    wink.run(f"navigate {web}/tr/libro")
+    wink.wait("(another page in Spanish)", lambda s: loaded("El libro")(s) and offer(s) == "offered es>en", timeout=10)
+    time.sleep(2.5)
+    check("after Show Original, the next page in Spanish is only offered", offer(wink.state()) == "offered es>en"
+          and "libro" in text("one"), (offer(wink.state()), text("one")))
+
+    # A language you read isn't offered.
+    wink.run("translate-languages en,fr", f"navigate {web}/tr/fr")
+    wink.wait("(a page in French)", loaded("Page française"))
+    time.sleep(2.8)
+    check("a page in another language you read isn't offered", offer(wink.state()) == "none", offer(wink.state()))
+    wink.run("translate-languages en", "reload")
+    wink.wait("(one you don't, again)", lambda s: loaded("Page française")(s) and offer(s) == "offered fr>en", timeout=10)
+
+    # Settings › General › "Offer to translate pages in other languages", off: no button, the menu still translates.
+    wink.run("offer-translation off", f"navigate {web}/tr/es2")
+    state = wink.wait("(a page in Spanish, with the offer turned off)", lambda s: loaded("Segunda página")(s) and offer(s) == "offered es>en",
+                      timeout=10)
+    check("with the offer turned off in Settings, the bar shows no button", chip(state) == "-", chip(state))
+    check("...but View › Translate to English is there", menu() == ["Translate to English"], menu())
+    wink.run("menu-pick View | Translate to English")
+    state = wink.wait("...and translates", lambda s: offer(s) == "translated es>en", timeout=60)
+    check("(then the button shows, to go back)", chip(state).startswith("Translated from Spanish."), chip(state))
+    wink.run("menu-pick View | Show Original", "offer-translation on")
+    wink.wait("(the original, and the offer on again)", lambda s: offer(s) == "offered es>en" and chip(s).startswith("This page is in Spanish."))
+
+    # What's on screen comes first, the page's text before its menu, each block's words as soon as they're done.
+    # (The framework does one thing at a time: what goes to it first shows first.)
+    wink.run(f"navigate {web}/tr/order")
+    wink.wait("(a page with a menu above two long paragraphs and a short one)",
+              lambda s: loaded("Orden")(s) and offer(s) == "offered es>en", timeout=10)
+    wink.run("menu-pick View | Translate to English")
+    next_then, deadline = None, time.time() + 40
+    while next_then is None and time.time() < deadline:
+        if not text("long").startswith("El pueblo"):
+            next_then = text("next")
+        else:
+            time.sleep(0.1)
+    check("each block's words show as soon as they're done: the first paragraph while the next is still at work",
+          next_then is not None and next_then.startswith("El pueblo"), (next_then or "(the first never was)")[:90])
+    wink.wait("(the whole page)", lambda s: offer(s) == "translated es>en", timeout=90)
+    order = json.loads(wink.evaluate("JSON.stringify(window.order)").removeprefix("ok "))
+    check("the page's own text comes first, from the top down, and its menu after it, though the menu is above it",
+          order[:3] == ["long", "next", "short"] and sorted(order[3:9]) == ["m1", "m2", "m3", "m4", "m5", "m6"], order)
+    check("...then what VoiceOver reads on screen, before the text further down; and what it reads there after that",
+          order[9:] == ["b1", "far", "b2"], order)
+    wink.run("menu-pick View | Show Original")
+    wink.wait("(the original)", lambda s: offer(s) == "offered es>en" and text("short") == "El sol sale por el este.")
+
+    # An encyclopedia's references: the framework glues their brackets onto the words beside them.
+    wink.run(f"navigate {web}/tr/ref")
+    wink.wait("(an encyclopedia's paragraph, with references)", lambda s: loaded("Referencias")(s) and offer(s) == "offered es>en",
+              timeout=10)
+    wink.run("menu-pick View | Translate to English")
+    wink.wait("(translated)", lambda s: offer(s) == "translated es>en" and "cat" in text("lead").lower(), timeout=60)
+    check("references keep their brackets, and the words in italics before them only their own",
+          text("r1") == "[1]" and text("r2") == "[2]" and text("sci").strip() and not any(c in text("sci") for c in "[](),"),
+          text("lead", html=True))
+    wink.run("menu-pick View | Show Original")
+    wink.wait("(the original)", lambda s: offer(s) == "offered es>en" and text("sci") == "Felis catus")
+    wink.run(f"navigate {web}/tr/pair")
+    wink.wait("(links side by side, a space apart)", lambda s: loaded("Pares")(s) and offer(s) == "offered es>en", timeout=10)
+    wink.run("menu-pick View | Translate to English")
+    wink.wait("(translated)", lambda s: offer(s) == "translated es>en" and "naturalist" in text("pair").lower(), timeout=60)
+    check("two links side by side keep the space between them, each its own word",
+          "Carlos Linneo" in text("pair") and text("first") == "Carlos" and text("last") == "Linneo", text("pair", html=True))
+    wink.run("menu-pick View | Show Original")
+    wink.wait("(the original)", lambda s: offer(s) == "offered es>en" and text("pair").startswith("Lo describió"))
+
+    # A news site's page: one-word labels keep their capitals, and words in attributes are translated, those that
+    # show and those read out; a box being typed in, and the styles and scripts the page adds later, aren't.
+    wink.run(f"navigate {web}/tr/labels")
+    wink.wait("(a news site's page)", lambda s: loaded("Noticias del día")(s) and offer(s) == "offered es>en", timeout=10)
+    wink.run("menu-pick View | Translate to English")
+    state = wink.wait("(translated)", lambda s: offer(s) == "translated es>en" and "government" in text("headline").lower(), timeout=60)
+    menu_labels = [text(item) for item in ("m1", "m2", "m3")]
+    check("a menu's one-word labels keep their capital letters", all(label[:1].isupper() for label in menu_labels)
+          and not any(label in ("Portada", "Comunidad", "Ayuda") for label in menu_labels), menu_labels)
+    check("...and a label in the infinitive reads as one (Editar: Edit)", text("edit") == "Edit", text("edit"))
+    check("a search box's placeholder is translated", "search" in attribute("search", "placeholder").lower(),
+          attribute("search", "placeholder"))
+    check("...and a button's label, as a label (Buscar: not to look for)", attribute("go", "value") not in ("Buscar", "")
+          and attribute("go", "value")[:1].isupper() and not attribute("go", "value").lower().startswith("to "), attribute("go", "value"))
+    check("...but not a button's the form sends with it", attribute("named", "value") == "Enviar", attribute("named", "value"))
+    check("(a reset button's)", attribute("clear", "value") not in ("Borrar todo", ""), attribute("clear", "value"))
+    check("a picture's description is translated (for VoiceOver, and when it can't show)",
+          "cat" in attribute("pic", "alt").lower(), attribute("pic", "alt"))
+    check("...a tooltip", "share" in attribute("share", "title").lower(), attribute("share", "title"))
+    check("...and what VoiceOver reads for a button or a link", "close" in attribute("close", "aria-label").lower()
+          and "share" in attribute("share", "aria-label").lower(), (attribute("close", "aria-label"), attribute("share", "aria-label")))
+    check("(an abbreviation's meaning)", "united nations" in attribute("org", "title").lower(), attribute("org", "title"))
+    check('(but not those a page marks translate="no")', attribute("own", "title") == "El nombre de la casa", attribute("own", "title"))
+    check("(nor a style's title, which names its set of styles)",
+          wink.evaluate("document.querySelector('style[title]').title") == "ok Estilo de la página"
+          and wink.evaluate("getComputedStyle(headline).color") == "ok rgb(1, 2, 3)",
+          (wink.evaluate("document.querySelector('style[title]').title"), wink.evaluate("getComputedStyle(headline).color")))
+    check("a box being typed in isn't translated", text("draft") == "Escribe aquí tu comentario sobre la noticia.", text("draft"))
+    check("a language switcher's codes stay as they are (a translation reads ES | EN | DE as is | in | of)",
+          text("langs") == "ES | EN | DE", text("langs"))
+    check("words the page says are in another language stay as they are, in a sentence that's translated",
+          text("word") == "Gemütlichkeit" and "winter" in text("quote").lower(), text("quote"))
+    check("...and links to the page in other languages, by their own names", text("others") == "FrançaisDeutsch", text("others"))
+    wink.run("eval late()")
+    wink.wait("a field the page adds later has its placeholder translated as it comes",
+              lambda s: "mail" in attribute("late-field", "placeholder").lower(), timeout=10)
+    time.sleep(1.5)  # (another round of the translator's)
+    check("...but not the words typed in a box", text("draft") == "Hola, escribo esto ahora mismo en la caja."
+          and text("typed") == "Y una línea nueva que acabo de escribir.", (text("draft"), text("typed")))
+    check("...nor a style the page adds", text("late-style").startswith("/* La nota en rojo")
+          and wink.evaluate("getComputedStyle(own).color") == "ok rgb(200, 0, 0)", text("late-style"))
+    check("...nor a script", text("late-script").startswith("/* Cuenta las veces"), text("late-script"))
+    wink.run("eval relabel()")
+    wink.wait("a placeholder the page changes is translated again", lambda s: "recipe" in attribute("search", "placeholder").lower(),
+              timeout=10)
+    wink.run("menu-pick View | Show Original")
+    wink.wait("Show Original puts the attributes' words back too",
+              lambda s: offer(s) == "offered es>en" and attribute("go", "value") == "Buscar" and attribute("pic", "alt")
+              == "Un gato negro durmiendo en una silla" and active(s) == "Noticias del día")
+    check("...each as the page had it", [attribute(e, n) for e, n in (("share", "title"), ("share", "aria-label"), ("close", "aria-label"),
+                                                                      ("clear", "value"), ("late-field", "placeholder"))]
+          == ["Compartir en las redes sociales", "Compartir este artículo", "Cerrar la ventana", "Borrar todo", "Tu correo electrónico"],
+          [attribute(e, n) for e, n in (("share", "title"), ("share", "aria-label"), ("close", "aria-label"), ("clear", "value"),
+                                         ("late-field", "placeholder"))])
+    check("...and the one the page changed itself is the page's", attribute("search", "placeholder") == "Buscar recetas de cocina"
+          and text("m1") == "Portada", (attribute("search", "placeholder"), text("m1")))
+
+    # A label the page repeats goes to the framework once.
+    wink.run(f"navigate {web}/tr/repeat")
+    wink.wait("(a page with the same label in a dozen places)", lambda s: loaded("Repetidos")(s) and offer(s) == "offered es>en",
+              timeout=10)
+    wink.run("menu-pick View | Translate to English")
+    state = wink.wait("(translated)", lambda s: offer(s) == "translated es>en", timeout=60)
+    more = json.loads(wink.evaluate("JSON.stringify([...document.querySelectorAll('.more')].map(p => p.textContent)"
+                                    ".concat(document.getElementById('more').title))").removeprefix("ok "))
+    check("a label the page repeats is translated in every place, a tooltip too", len(more) == 13 and len(set(more)) == 1
+          and "read" in more[0].lower(), more)
+    check("...with one request to the framework for it (three for the page, its heading and title too)", requests(state) == 3,
+          requests(state))
+    wink.run("menu-pick View | Show Original")
+    wink.wait("(the original)", lambda s: offer(s) == "offered es>en" and text("top").startswith("Las noticias"))
+
+    # A private window: on the Mac, so as anywhere.
+    wink.run(f"private {web}/tr/es2")
+    wink.wait("(a private window)", lambda s: "private=true" in s and loaded("Segunda página")(s))
+    wink.wait("a private window's page is offered too", lambda s: offer(s) == "offered es>en", timeout=10)
+    wink.run("menu-pick View | Translate to English")
+    wink.wait("...and translated", lambda s: offer(s) == "translated es>en" and "children" in text("one").lower(), timeout=60)
+    wink.run("close-window")
+    wink.wait("(the private window closed)", lambda s: "private=true" not in s)
+
+    wink.run("translate-languages system")
+    while len(lines(wink.state(), "browser window:")) > before:
+        n = len(lines(wink.state(), "browser window:"))
+        wink.run("close-window")
+        wink.wait("(this section's windows closed)", lambda s, n=n: len(lines(s, "browser window:")) < n)
+
+
 def main():
     web = serve(Site)
     certificate = self_signed()
     secure, either = serve(Site, certificate), serve_either(Site, certificate)
     web_url = f"http://127.0.0.1:{web.server_address[1]}"
     secure_url = f"https://127.0.0.1:{secure.server_address[1]}"
-    global WEB_PORT, DOOR, EAR
+    global WEB_PORT, DOOR, EAR, TRUSTED_KEYS
     WEB_PORT, DOOR, EAR = web.server_address[1], Door(), Ear()
+    trusted_certificate, TRUSTED_KEYS = trusted_signed()
+    trusted = serve(Site, trusted_certificate)
     plain, tls, nothing = WEB_PORT, secure.server_address[1], closed_port()
     for host, https_port in ((PLAIN_HOST, nothing), (SILENT_HOST, DOOR.port), (UNSIGNED_HOST, tls), (SECURE_HOST, tls),
                              (LONE_HOST, nothing)):
@@ -8032,6 +10627,7 @@ def main():
     # The first rule that fits wins: the HTTPS-only name's own two ports go before its catch-all.
     RULES[:0] = [f"MAP {STRICT_HOST}:443 127.0.0.1:{tls}", f"MAP {STRICT_HOST}:80 127.0.0.1:{plain}"]
     RULES.append(f"MAP {VAULT_HOST}:{VAULT_PORT} 127.0.0.1:{either.server_address[1]}")
+    RULES.append(f"MAP {TRUSTED_HOST}:443 127.0.0.1:{trusted.server_address[1]}")
     # A name that doesn't exist; and should the engine ask Google about the
     # network after a certificate error, the question ends up here, on record.
     RULES.extend([f"MAP {MISSING_HOST} ~NOTFOUND", f"MAP *.gstatic.com:80 127.0.0.1:{plain}",
@@ -8039,6 +10635,11 @@ def main():
     RULES.extend(rule for host in TRACE_HOSTS for rule in (f"MAP {host} 127.0.0.1", f"MAP *.{host} 127.0.0.1"))
     RULES.extend(f"MAP {host} 127.0.0.1" for host in (BEFORE_HOST, DURING_HOST, BOTH_HOST, NAP_HOST, NAP_WORKER_HOST))
     RULES.extend(rule for host in HISTORY_HOSTS for rule in (f"MAP {host} 127.0.0.1", f"MAP *.{host} 127.0.0.1"))
+    RULES.extend(f"MAP {host} 127.0.0.1" for host in OFTEN_HOSTS)
+    RULES.append(f"MAP {TASK_FRAME_HOST} 127.0.0.1")
+    RULES.extend(rule for host in REPORT_HOSTS for rule in (f"MAP {host} 127.0.0.1", f"MAP *.{host} 127.0.0.1"))
+    # (Should a tracker get past the blocker, what it's asked goes to this Mac, never to the tracker.)
+    RULES.extend(rule for host in REPORT_TRACKERS for rule in (f"MAP {host} 127.0.0.1", f"MAP *.{host} 127.0.0.1"))
     # Google's online spelling service, and where Chromium elsewhere fetches its dictionaries from:
     # whatever is asked of them is noted down (and nothing should be).
     RULES.extend([f"MAP www.googleapis.com 127.0.0.1:{EAR.port}", f"MAP *.gvt1.com 127.0.0.1:{EAR.port}"])

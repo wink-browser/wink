@@ -31,7 +31,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // MARK: - Launch
 
     func applicationWillFinishLaunching(_ notification: Notification) {
-        if DebugDriver.isHeadless { NSApp.setActivationPolicy(.accessory) }
+        if DebugDriver.isHeadless {
+            NSApp.setActivationPolicy(.accessory)
+            // ...nor the engine's own windows (Chromium's picture in picture),
+            // while Wink's count as seen (NSWindow+Headless).
+            NSWindow.keepEngineWindowsClear()
+        }
         WinkWebView.offersTranslation = PageWords.canTranslate
         NSApp.mainMenu = MainMenu.build()
         NSAppleEventManager.shared().setEventHandler(
@@ -43,6 +48,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let paths = WinkPaths.shared
         HistoryStore.shared.open(at: paths.state.appendingPathComponent("history.sqlite"))
         HistoryStore.shared.prune(olderThanDays: WinkSettings.shared.historyRetentionDays)
+        _ = PrivacyReport.shared  // (what's older than the Privacy Report keeps goes now too)
         ReadingList.shared.start()
         ContentBlockerService.shared.start()
         // What sites were let use (or refused) is for one session: Chromium would keep it for good.
@@ -297,10 +303,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard let window = activeWindow else { newWindow(isPrivate: false); return }
         window.focusAddressBar()
     }
-    @objc func closeTabAction(_ sender: Any?) {
-        if let settingsWindow, NSApp.keyWindow === settingsWindow { settingsWindow.close(); return }
+    @objc func closeTabAction(_ sender: Any?) { closeTab(inFront: NSApp.keyWindow) }
+
+    /// ⌘W: a window of Wink's own that has no tabs (Settings, Import, the Task Manager, the Privacy Report) closes
+    /// when it's in front, as in any Mac app, rather than a tab of the browser window behind it.
+    func closeTab(inFront key: NSWindow?) {
+        if let key, key === settingsWindow || ImportWindow.owns(key) || TaskManager.owns(key) || PrivacyReportWindow.owns(key) {
+            key.close()
+            return
+        }
         activeWindow?.closeActiveTab()
     }
+
+    /// Window › Task Manager.
+    @objc func taskManagerAction(_ sender: Any?) { TaskManager.show() }
+    /// Wink › Privacy Report.
+    @objc func privacyReportAction(_ sender: Any?) { PrivacyReportWindow.show() }
     @objc func closeWindowAction(_ sender: Any?) { NSApp.keyWindow?.performClose(nil) }
     @objc func reopenClosedTabAction(_ sender: Any?) { RecentlyClosed.shared.reopenLast() }
     @objc func toggleDownloadsAction(_ sender: Any?) { activeWindow?.state.downloadsVisible.toggle() }
@@ -345,6 +363,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc func zoomOutAction(_ sender: Any?) { activeWindow?.zoom(.zoomOut) }
     @objc func actualSizeAction(_ sender: Any?) { activeWindow?.zoom(.actualSize) }
     @objc func toggleReaderAction(_ sender: Any?) { activeWindow?.toggleReader() }
+    @objc func translatePageAction(_ sender: Any?) { activeWindow?.toggleTranslation() }
+    /// View › Listen to Page (⇧⌘U), or Stop Listening for the page being read.
+    @objc func listenAction(_ sender: Any?) {
+        if let tab = activeWindow?.activeTab { Listening.shared.toggle(tab) }
+    }
+    @objc func pauseListeningAction(_ sender: Any?) { Listening.shared.togglePause() }
+    @objc func pictureInPictureAction(_ sender: Any?) { activeWindow?.enterPictureInPicture() }
     @objc func hideDistractingItemsAction(_ sender: Any?) { activeWindow?.toggleHidingItems() }
     @objc func showHiddenItemsAction(_ sender: Any?) { activeWindow?.showHiddenItems() }
     @objc func toggleSidebarAction(_ sender: Any?) { activeWindow?.toggleSidebar() }
@@ -477,6 +502,20 @@ extension AppDelegate: NSMenuItemValidation {
             let tab = activeWindow?.activeTab
             menuItem.title = tab?.reader != nil ? "Hide Reader" : "Show Reader"
             return tab?.reader != nil || tab?.readerAvailable == true
+        case #selector(listenAction(_:)):
+            let tab = activeWindow?.activeTab
+            let reading = tab.map { Listening.shared.isReading($0) } ?? false
+            menuItem.title = reading ? "Stop Listening" : "Listen to Page"
+            return reading || Listening.canListen(to: tab)
+        case #selector(pauseListeningAction(_:)):
+            menuItem.title = Listening.shared.phase == .paused ? "Resume Listening" : "Pause Listening"
+            return Listening.shared.phase == .speaking || Listening.shared.phase == .paused
+        case #selector(translatePageAction(_:)):
+            let tab = activeWindow?.activeTab
+            let translation = tab?.translation ?? .none
+            menuItem.title = PageTranslator.menuTitle(translation)
+            menuItem.isHidden = !PageTranslator.isAvailable
+            return tab?.reader == nil && translation != .none
         case #selector(moveTabToNewWindowAction(_:)):
             guard let window = activeWindow, let tab = window.activeTab else { return false }
             return window.canMoveToNewWindow(tab)
@@ -495,7 +534,7 @@ extension AppDelegate: NSMenuItemValidation {
         case #selector(findNextAction(_:)), #selector(findPreviousAction(_:)), #selector(findAction(_:)),
              #selector(useSelectionForFindAction(_:)), #selector(reloadAction(_:)), #selector(hardReloadAction(_:)),
              #selector(devToolsAction(_:)), #selector(printAction(_:)), #selector(exportPDFAction(_:)), #selector(savePageAction(_:)),
-             #selector(copyURLAction(_:)), #selector(shareTabWithAgentsAction(_:)):
+             #selector(copyURLAction(_:)), #selector(shareTabWithAgentsAction(_:)), #selector(pictureInPictureAction(_:)):
             // These act on the page in front: there has to be one.
             return activeWindow?.activeTab?.hasPage ?? false
         case #selector(zoomInAction(_:)):

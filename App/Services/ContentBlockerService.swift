@@ -76,6 +76,7 @@ final class ContentBlockerService {
         SiteZoom.forget(where: matches)
         HiddenItems.shared.forget(where: matches)
         SiteEngagement.forget(where: matches)
+        PrivacyReport.shared.forget(where: matches)
         SitePermissions.shared.forget(where: matches, in: tab.profile)
         // The caches can't be cleared by site, so they go whole (which costs
         // other sites a download, nothing more), with the engine's compiled

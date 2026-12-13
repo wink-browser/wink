@@ -27,6 +27,20 @@ enum MouseButtons {
     }
 }
 
+extension NSEvent {
+    /// Whether what is being chosen now (a menu item, a row of a list) was chosen with ⌘ held, which opens it
+    /// in a new tab, as in Safari and Chrome. Only the click or key press that chose it counts: AppKit leaves an
+    /// item chosen without one (by VoiceOver, Voice Control or AppleScript) whatever event came last, maybe a
+    /// ⌘-click from long before. That press is a moment old; an older one chose nothing here.
+    @MainActor static var choosingWithCommand: Bool {
+        guard let event = NSApp.currentEvent,
+              [.leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp, .otherMouseDown, .otherMouseUp, .keyDown]
+                .contains(event.type),
+              ProcessInfo.processInfo.systemUptime - event.timestamp < 1 else { return false }
+        return event.modifierFlags.contains(.command)
+    }
+}
+
 extension View {
     /// The middle button on this tab closes it, as in Chrome, Firefox and Arc.
     func closesOnMiddleClick(_ tab: Tab, controller: BrowserWindowController) -> some View {

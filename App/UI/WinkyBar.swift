@@ -77,7 +77,7 @@ struct WinkyBarView: View {
                         .font(.system(size: 12, weight: .bold))
                         .foregroundStyle(canSend ? Color.white : Color.secondary)
                         .frame(width: 28, height: 28)
-                        .background(Circle().fill(canSend ? Color(nsColor: Theme.cobaltNS) : Color.primary.opacity(0.08)))
+                        .background(Circle().fill(canSend ? Color(nsColor: Theme.cobaltNS) : Theme.fill(0.08)))
                 }
                 .buttonStyle(.plain)
                 .disabled(!canSend)
@@ -166,7 +166,7 @@ struct WinkyBarView: View {
         }
         .padding(16)
         .background(RoundedRectangle(cornerRadius: 18, style: .continuous).fill(.regularMaterial))
-        .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(Color.primary.opacity(0.08)))
+        .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(Theme.hairline))
         .shadow(color: .black.opacity(0.12), radius: 16, y: 6)
     }
 

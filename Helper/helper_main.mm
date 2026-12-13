@@ -41,7 +41,10 @@ class WinkRendererApp : public CefApp, public CefRenderProcessHandler {
       // This page can speak for itself. If it later holds on to its tab (a
       // script that never ends) while the user has sent the tab elsewhere, its
       // silence is what tells the browser so: WinkWebView's leave watch.
-      frame->SendProcessMessage(PID_BROWSER, CefProcessMessage::Create("wink.here"));
+      // (With this process's number: Window › Task Manager's name for it.)
+      CefRefPtr<CefProcessMessage> here = CefProcessMessage::Create("wink.here");
+      here->GetArgumentList()->SetInt(0, static_cast<int>(getpid()));
+      frame->SendProcessMessage(PID_BROWSER, here);
     }
     if (!gpc_) return;
     // Global Privacy Control (https://globalprivacycontrol.org): the

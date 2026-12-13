@@ -82,12 +82,14 @@ enum PrivacyActions {
         WinkProfile.default.deleteCookiesCreated(since: start) { _ in }
         WinkProfile.default.clearBrowsingData([.cache, .httpAuth, .connections, .certificateExceptions]) {}
         RecentlyClosed.shared.forget(since: start)
+        SearchSuggestions.shared.forget()  // (the engine's answers kept in memory: what was typed)
         DownloadManager.shared.clearFinished { $0.started >= start }  // (the list; the files stay)
         forgetTabHistory { ($0.visited ?? .distantFuture) >= start }  // (a page with no time known goes too)
         FaviconCache.shared.forget { gone.contains($0) }
         SiteZoom.forget(since: start)
         HiddenItems.shared.forget(since: start)  // (the pages where something was hidden in that time show it again)
         SiteEngagement.forget(since: start)
+        PrivacyReport.shared.forget(since: start)  // (the sites used in that time)
         askProfile([("Network.clearBrowserCache", [:])] + origins.map {
             ("Storage.clearDataForOrigin", ["origin": $0, "storageTypes": storageButCookies])
         })
@@ -112,8 +114,10 @@ enum PrivacyActions {
         SiteZoom.forget()  // (the profile keeps each zoomed site, and when)
         HiddenItems.shared.forget()  // (and the pages where something was hidden)
         SiteEngagement.forget()  // (and each site used, and played)
+        PrivacyReport.shared.forget()  // (and the sites visited, with what was blocked on them)
         HistoryStore.shared.clearAll()
         RecentlyClosed.shared.clear()
+        SearchSuggestions.shared.forget()  // (the engine's answers kept in memory: what was typed)
         DownloadManager.shared.clearFinished()  // the list of what was downloaded, as Safari's Clear History; the files stay
         forgetTabHistory { _ in true }
         FaviconCache.shared.clear()

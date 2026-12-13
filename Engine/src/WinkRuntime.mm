@@ -2,7 +2,16 @@
 
 #import "WinkInternal.h"
 
+#include <libproc.h>
+#include <mach/mach_time.h>
+#include <signal.h>
+#include <sys/sysctl.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <cstring>
 #include <memory>
+#include <string>
 #include <vector>
 
 #include "content_blocker.h"
@@ -10,6 +19,7 @@
 #include "include/cef_browser_process_handler.h"
 #include "include/cef_command_line.h"
 #include "include/cef_resource_request_handler.h"
+#include "include/cef_task_manager.h"
 #include "include/cef_version.h"
 #include "include/wrapper/cef_library_loader.h"
 
@@ -255,6 +265,113 @@ void ApplyProfilePreferences(CefRefPtr<CefRequestContext> context) {
 
 }  // namespace wink
 
+@implementation WinkProcess
+
+- (instancetype)initWithPid:(int)pid kind:(NSString*)kind service:(NSString*)service {
+  if ((self = [super init])) {
+    _pid = pid;
+    _kind = [kind copy];
+    _service = [service copy];
+    rusage_info_v4 usage = {};
+    if (proc_pid_rusage(pid, RUSAGE_INFO_V4, reinterpret_cast<rusage_info_t*>(&usage)) == 0) {
+      // (Processor time comes in the machine's ticks.)
+      static mach_timebase_info_data_t base = [] {
+        mach_timebase_info_data_t info = {};
+        mach_timebase_info(&info);
+        return info;
+      }();
+      _memory = static_cast<int64_t>(usage.ri_phys_footprint);
+      _cpuTime = static_cast<double>(usage.ri_user_time + usage.ri_system_time) * base.numer / base.denom / 1e9;
+    } else {
+      _memory = -1;
+    }
+  }
+  return self;
+}
+
+@end
+
+@implementation WinkTask
+
+- (instancetype)initWithInfo:(const CefTaskInfo&)info {
+  if ((self = [super init])) {
+    switch (info.type) {
+      case CEF_TASK_TYPE_BROWSER: _kind = @"browser"; break;
+      case CEF_TASK_TYPE_GPU: _kind = @"gpu"; break;
+      case CEF_TASK_TYPE_UTILITY: _kind = @"utility"; break;
+      case CEF_TASK_TYPE_RENDERER:
+      case CEF_TASK_TYPE_GUEST:
+      case CEF_TASK_TYPE_EXTENSION: _kind = @"renderer"; break;
+      case CEF_TASK_TYPE_DEDICATED_WORKER:
+      case CEF_TASK_TYPE_SHARED_WORKER:
+      case CEF_TASK_TYPE_SERVICE_WORKER: _kind = @"worker"; break;
+      default: _kind = @"other"; break;
+    }
+    _title = [NSString stringWithUTF8String:CefString(&info.title).ToString().c_str()] ?: @"";
+  }
+  return self;
+}
+
+@end
+
+namespace {
+
+/// The value of `--name=` among a process's arguments, nil if it has none (or
+/// they can't be read: it has ended, or isn't one of Wink's).
+NSString* ProcessArgument(pid_t pid, const char* name) {
+  int mib[3] = {CTL_KERN, KERN_PROCARGS2, pid};
+  size_t size = 0;
+  if (sysctl(mib, 3, nullptr, &size, nullptr, 0) != 0 || size < sizeof(int)) return nil;
+  std::vector<char> buffer(size);
+  if (sysctl(mib, 3, buffer.data(), &size, nullptr, 0) != 0 || size < sizeof(int)) return nil;
+  // (The count of arguments, the program's path, a few zeros, then the arguments.)
+  int count = 0;
+  std::memcpy(&count, buffer.data(), sizeof(count));
+  size_t at = sizeof(count);
+  while (at < size && buffer[at] != '\0') ++at;
+  while (at < size && buffer[at] == '\0') ++at;
+  const std::string prefix = std::string("--") + name + "=";
+  for (int i = 0; i < count && at < size; ++i) {
+    const char* argument = buffer.data() + at;
+    const size_t length = strnlen(argument, size - at);
+    if (length > prefix.size() && std::strncmp(argument, prefix.c_str(), prefix.size()) == 0) {
+      return [[NSString alloc] initWithBytes:argument + prefix.size()
+                                      length:length - prefix.size()
+                                    encoding:NSUTF8StringEncoding];
+    }
+    at += length + 1;
+  }
+  return nil;
+}
+
+/// The engine's processes: Wink's children, which Chromium starts.
+std::vector<pid_t> ChildProcesses() {
+  std::vector<pid_t> pids(512);
+  const int count = proc_listchildpids(getpid(), pids.data(), static_cast<int>(pids.size() * sizeof(pid_t)));
+  pids.resize(count > 0 ? std::min(static_cast<size_t>(count), pids.size()) : 0);
+  return pids;
+}
+
+/// What Chromium started a process as: its `--type=`, and for a utility
+/// process what it serves.
+NSString* KindOfProcess(pid_t pid, NSString* __autoreleasing* service) {
+  NSString* type = ProcessArgument(pid, "type");
+  *service = @"";
+  if ([type isEqualToString:@"renderer"]) return @"renderer";
+  if ([type isEqualToString:@"gpu-process"]) {
+    *service = type;
+    return @"gpu";
+  }
+  if ([type isEqualToString:@"utility"]) {
+    *service = ProcessArgument(pid, "utility-sub-type") ?: @"";
+    return @"utility";
+  }
+  *service = type ?: @"";
+  return @"other";
+}
+
+}  // namespace
+
 @implementation WinkRuntime
 
 + (BOOL)loadEngineLibrary {
@@ -348,6 +465,41 @@ void ApplyProfilePreferences(CefRefPtr<CefRequestContext> context) {
 
 + (void)setRelaunchHandler:(void (^)(NSArray<NSString*>*))handler {
   g_relaunch_handler = [handler copy];
+}
+
++ (NSArray<WinkProcess*>*)processes {
+  NSMutableArray<WinkProcess*>* found = [NSMutableArray array];
+  [found addObject:[[WinkProcess alloc] initWithPid:getpid() kind:@"browser" service:@""]];
+  for (const pid_t pid : ChildProcesses()) {
+    NSString* service = nil;
+    NSString* kind = KindOfProcess(pid, &service);
+    WinkProcess* process = [[WinkProcess alloc] initWithPid:pid kind:kind service:service];
+    if (process.memory >= 0) [found addObject:process];  // (one that has just ended can't be measured)
+  }
+  return found;
+}
+
++ (BOOL)endPageProcess:(int)pid {
+  // Still one of the engine's page processes, right now: a child of Wink's (whose number can't go to another
+  // process before Wink has heard it end), started as a renderer.
+  if (pid <= 0 || pid == getpid()) return NO;
+  const std::vector<pid_t> children = ChildProcesses();
+  if (std::find(children.begin(), children.end(), pid) == children.end()) return NO;
+  NSString* service = nil;
+  if (![KindOfProcess(pid, &service) isEqualToString:@"renderer"]) return NO;
+  return kill(pid, SIGKILL) == 0;
+}
+
++ (NSArray<WinkTask*>*)tasks {
+  CefRefPtr<CefTaskManager> tasks = CefTaskManager::GetTaskManager();
+  CefTaskManager::TaskIdList ids;
+  if (!tasks || !tasks->GetTaskIdsList(ids)) return @[];
+  NSMutableArray<WinkTask*>* found = [NSMutableArray arrayWithCapacity:ids.size()];
+  for (const int64_t task : ids) {
+    CefTaskInfo info;
+    if (tasks->GetTaskInfo(task, info)) [found addObject:[[WinkTask alloc] initWithInfo:info]];
+  }
+  return found;
 }
 
 + (NSString*)chromiumVersion {

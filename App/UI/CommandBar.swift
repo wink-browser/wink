@@ -3,7 +3,9 @@ import WinkEngine
 
 /// One row in the command bar.
 struct CommandSuggestion {
-    enum Kind { case url, search, history, bookmark, readingList, tab, ask }
+    /// (`suggestion`: a search the search engine suggested for what was typed; `answer`: a sum or a
+    /// conversion worked out on this Mac, Answers, its value what choosing it copies.)
+    enum Kind { case url, search, suggestion, history, bookmark, readingList, tab, ask, answer }
     let kind: Kind
     let title: String
     let subtitle: String
@@ -12,6 +14,8 @@ struct CommandSuggestion {
     var tab: Tab?
     /// The address is what was typed with "https://" put in front by Wink (URLInput.Resolved).
     var schemeAssumed = false
+    /// The row's symbol, in place of its kind's (an answer's: a calculation's or a conversion's).
+    var symbol: String?
 }
 
 /// Spotlight-style command bar: address, search, open tabs, bookmarks,
@@ -31,6 +35,8 @@ final class CommandBarController: NSObject, NSTextFieldDelegate, NSWindowDelegat
     private var suggestions: [CommandSuggestion] = []
     private var selectedIndex = 0
     private var rowViews: [SuggestionRowView] = []
+    /// The search engine's suggestions (Settings › Privacy › Search suggestions while typing).
+    private let asker = SuggestionAsker()
 
     private let fieldHeight: CGFloat = 54
     private let rowHeight: CGFloat = 40
@@ -44,6 +50,9 @@ final class CommandBarController: NSObject, NSTextFieldDelegate, NSWindowDelegat
         self.mode = mode
         let panel = self.panel ?? makePanel()
         self.panel = panel
+        let firm = DisplayOptions.shared.increaseContrast
+        effect.layer?.borderWidth = firm ? 1 : 0.5
+        effect.layer?.borderColor = (firm ? NSColor.labelColor.withAlphaComponent(0.6) : NSColor.separatorColor).cgColor
         if mode == .navigate, let url = controller.state.activeTab?.url, !url.isEmpty {
             field.stringValue = url
         } else {
@@ -70,7 +79,19 @@ final class CommandBarController: NSObject, NSTextFieldDelegate, NSWindowDelegat
         recompute()
     }
 
+    /// Development hook (DebugDriver): choose a row, as Return on it would.
+    func debugChoose(_ index: Int) {
+        execute(index)
+    }
+
+    /// Development (DebugDriver): what the command bar shows.
+    var debugSummary: String {
+        let rows = isVisible ? suggestions.prefix(maxRows).map { "\($0.kind):\($0.title)" } : []
+        return "commandbar visible=\(isVisible) text=\(field.stringValue) selected=\(selectedIndex) rows=\(rows)"
+    }
+
     func hide() {
+        asker.cancel()
         guard let panel, panel.isVisible else { return }
         panel.parent?.removeChildWindow(panel)
         panel.orderOut(nil)
@@ -148,8 +169,23 @@ final class CommandBarController: NSObject, NSTextFieldDelegate, NSWindowDelegat
     // MARK: - Suggestions
 
     private func recompute() {
-        suggestions = buildSuggestions(for: field.stringValue)
+        let text = field.stringValue
+        let known = asker.suggestions(for: text, isPrivate: target?.state.isPrivate ?? false) { [weak self] found in
+            self?.engineAnswered(found, for: text)
+        }
+        suggestions = Suggestions.adding(known, to: buildSuggestions(for: text), for: text, maxRows: maxRows)
         selectedIndex = 0
+        rebuildRows()
+        if let panel, let window = target?.window { position(panel, in: window) }
+    }
+
+    /// The engine's suggestions came for what was typed: shown with the rest,
+    /// the chosen row still chosen.
+    private func engineAnswered(_ found: [String], for text: String) {
+        guard isVisible, field.stringValue == text else { return }
+        let chosen = suggestions.indices.contains(selectedIndex) ? suggestions[selectedIndex].value : nil
+        suggestions = Suggestions.adding(found, to: suggestions, for: text, maxRows: maxRows)
+        selectedIndex = chosen.flatMap { value in suggestions.firstIndex { $0.value == value } } ?? 0
         rebuildRows()
         if let panel, let window = target?.window { position(panel, in: window) }
     }
@@ -221,6 +257,11 @@ final class CommandBarController: NSObject, NSTextFieldDelegate, NSWindowDelegat
             if suggestions.indices.contains(selectedIndex), [.history, .bookmark].contains(suggestions[selectedIndex].kind) {
                 field.stringValue = suggestions[selectedIndex].value
                 recompute()
+            } else if suggestions.indices.contains(selectedIndex), suggestions[selectedIndex].kind == .suggestion {
+                // A suggested search to go on typing from.
+                field.stringValue = suggestions[selectedIndex].title
+                field.currentEditor()?.selectedRange = NSRange(location: (field.stringValue as NSString).length, length: 0)
+                recompute()
             }
             return true
         default: return false
@@ -270,12 +311,13 @@ final class SuggestionRowView: NSView {
         let symbol: String
         switch suggestion.kind {
         case .url: symbol = "globe"
-        case .search: symbol = "magnifyingglass"
+        case .search, .suggestion: symbol = "magnifyingglass"
         case .history: symbol = "clock"
         case .bookmark: symbol = "bookmark"
         case .readingList: symbol = "eyeglasses"
         case .tab: symbol = "square.on.square"
         case .ask: symbol = "sparkle"
+        case .answer: symbol = suggestion.symbol ?? "equal"
         }
         if suggestion.kind == .ask, let eye = Brand.eyeImage {
             icon.image = eye
@@ -322,7 +364,10 @@ final class SuggestionRowView: NSView {
     // rather than a slab of colour.
     private func updateColors() {
         effectiveAppearance.performAsCurrentDrawingAppearance {
-            layer?.backgroundColor = isSelected ? NSColor.labelColor.withAlphaComponent(0.1).cgColor : NSColor.clear.cgColor
+            let firm = DisplayOptions.shared.increaseContrast
+            layer?.backgroundColor = isSelected ? NSColor.labelColor.withAlphaComponent(firm ? 0.2 : 0.1).cgColor : NSColor.clear.cgColor
+            layer?.borderWidth = isSelected && firm ? 1 : 0
+            layer?.borderColor = NSColor.labelColor.withAlphaComponent(0.6).cgColor
         }
         title.textColor = .labelColor
         subtitle.textColor = .secondaryLabelColor

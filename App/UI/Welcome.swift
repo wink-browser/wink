@@ -64,7 +64,7 @@ private struct WelcomeCard: View {
         .frame(width: 780, height: 500)
         .background(RoundedRectangle(cornerRadius: 22, style: .continuous).fill(Color(nsColor: .windowBackgroundColor)))
         .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 22, style: .continuous).strokeBorder(Color.primary.opacity(0.08)))
+        .overlay(RoundedRectangle(cornerRadius: 22, style: .continuous).strokeBorder(Theme.hairline))
         .shadow(color: .black.opacity(0.28), radius: 40, y: 18)
         .animation(.smooth(duration: 0.35), value: model.step)
     }
@@ -86,7 +86,7 @@ private struct WelcomeCard: View {
                     .textCase(.uppercase)
                     .foregroundStyle(Color(nsColor: Theme.cobaltNS))
                     .padding(.horizontal, 10).padding(.vertical, 5)
-                    .background(Capsule().fill(Color(nsColor: Theme.paperNS).opacity(0.94)))
+                    .background(Capsule().fill(Color(nsColor: Theme.paperNS).opacity(Theme.solid(0.94))))
                     .padding(18)
             }
     }
@@ -225,7 +225,7 @@ private struct WelcomeCard: View {
             HStack(spacing: 6) {
                 ForEach(0..<model.steps, id: \.self) { index in
                     Capsule()
-                        .fill(index == model.step ? Color(nsColor: Theme.cobaltNS) : Color.primary.opacity(0.15))
+                        .fill(index == model.step ? Color(nsColor: Theme.cobaltNS) : Theme.line(0.15))
                         .frame(width: index == model.step ? 18 : 6, height: 6)
                 }
             }
@@ -298,7 +298,7 @@ private struct WelcomeCard: View {
             Text(keys)
                 .font(.system(size: 12, weight: .medium, design: .rounded))
                 .padding(.horizontal, 7).padding(.vertical, 2)
-                .background(RoundedRectangle(cornerRadius: 5).fill(Color.primary.opacity(0.07)))
+                .background(RoundedRectangle(cornerRadius: 5).fill(Theme.fill(0.07)))
                 .frame(minWidth: 44, alignment: .leading)
             Text(label).font(.system(size: 14)).foregroundStyle(.secondary)
         }

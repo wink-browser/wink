@@ -272,6 +272,10 @@ struct StripTab: View {
             RoundedRectangle(cornerRadius: Theme.rowRadius, style: .continuous)
                 .fill(isActive ? Theme.rowSelected : (hovering ? Theme.rowHover : .clear))
         )
+        .overlay(
+            RoundedRectangle(cornerRadius: Theme.rowRadius, style: .continuous)
+                .strokeBorder(isActive ? Theme.rowSelectedEdge : .clear)
+        )
         .contentShape(Rectangle())
         .onHover { hovering = $0 }
         .onTapGesture { controller.select(tab) }
@@ -295,9 +299,9 @@ struct StripPinnedTab: View {
             }
             .frame(width: TabStripLayout.pinnedWidth, height: TabStripLayout.tabHeight)
             .background(RoundedRectangle(cornerRadius: Theme.rowRadius, style: .continuous)
-                .fill(isActive ? Theme.rowSelected : Color.primary.opacity(hovering ? 0.07 : 0.04)))
+                .fill(isActive ? Theme.rowSelected : Theme.fill(hovering ? 0.07 : 0.04)))
             .overlay(RoundedRectangle(cornerRadius: Theme.rowRadius, style: .continuous)
-                .strokeBorder(isActive ? Color.accentColor.opacity(0.35) : .clear))
+                .strokeBorder(Theme.tileEdge(selected: isActive)))
             .contentShape(Rectangle())
             .onHover { hovering = $0 }
             .onTapGesture { controller.select(tab) }
@@ -357,7 +361,7 @@ struct StripGroupChip: View {
             Button { group.tabs.forEach { controller.closeTab($0) } } label: {
                 Image(systemName: "xmark").font(.system(size: 8, weight: .bold))
                     .frame(width: 16, height: 16)
-                    .background(Circle().fill(Color.primary.opacity(0.08)))
+                    .background(Circle().fill(Theme.fill(0.08)))
             }
             .buttonStyle(.plain)
             .foregroundStyle(.secondary)

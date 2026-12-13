@@ -20,7 +20,10 @@ import WinkEngine
 /// The script holds the selectors of that site's pages alone, so that no site is
 /// handed what was hidden on another's: a page of another site on its way (the
 /// engine's OnBeforeBrowse) has its site's given before it comes, and run again
-/// as it comes, in case it came first. It puts a sheet in the page that is that
+/// as it comes, in case it came first. A brand-new tab's first page can: DevTools
+/// hands the script to a renderer only as that renderer starts, with the page, so
+/// the page's own script may see a hidden part, and now and then a frame is drawn
+/// with it (Tests/browser_ux_test.py, hide_items). It puts a sheet in the page that is that
 /// page's own; given again when what is hidden changes, it runs at once.
 @MainActor
 @Observable

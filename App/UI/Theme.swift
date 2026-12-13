@@ -52,9 +52,34 @@ enum Theme {
     /// Exponential ease-out: fast start, long gentle settle.
     static let easeOut = CAMediaTimingFunction(controlPoints: 0.16, 1, 0.3, 1)
 
-    static let rowSelected = Color.primary.opacity(0.09)
-    static let rowHover = Color.primary.opacity(0.05)
-    static let hairline = Color.primary.opacity(0.08)
+    // Quiet by design; firm when the Mac's Increase Contrast is on, as Apple's
+    // own lines and fills are, and solid where they let things show through
+    // when Reduce Transparency is on (DisplayOptions).
+    @MainActor static var rowSelected: Color { fill(0.09) }
+    @MainActor static var rowHover: Color { fill(0.05) }
+    @MainActor static var hairline: Color { line(0.08) }
+    /// The outline of the tab in front: none, or with Increase Contrast a firm one.
+    @MainActor static var rowSelectedEdge: Color {
+        DisplayOptions.shared.increaseContrast ? Color.primary.opacity(0.6) : .clear
+    }
+    /// A pinned tab's outline: the accent's for the one in front; with
+    /// Increase Contrast every tile has one, firm.
+    @MainActor static func tileEdge(selected: Bool) -> Color {
+        let firm = DisplayOptions.shared.increaseContrast
+        return selected ? Color.accentColor.opacity(firm ? 1 : 0.35) : (firm ? Color.primary.opacity(0.4) : .clear)
+    }
+    /// A line (an edge, a separator, a track) this faint, firm with Increase Contrast.
+    @MainActor static func line(_ opacity: Double) -> Color {
+        Color.primary.opacity(DisplayOptions.shared.increaseContrast ? max(opacity, 0.5) : opacity)
+    }
+    /// A quiet fill this faint, twice as strong with Increase Contrast.
+    @MainActor static func fill(_ opacity: Double) -> Color {
+        Color.primary.opacity(DisplayOptions.shared.increaseContrast ? min(opacity * 2, 1) : opacity)
+    }
+    /// How much of a see-through surface shows: all of it with Reduce Transparency.
+    @MainActor static func solid(_ opacity: Double) -> Double {
+        DisplayOptions.shared.reduceTransparency ? 1 : opacity
+    }
 
     static func font(_ size: CGFloat, _ weight: Font.Weight = .regular) -> Font {
         .system(size: size, weight: weight)

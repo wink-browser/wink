@@ -440,7 +440,7 @@ struct FullscreenHintView: View {
         .foregroundStyle(.white)
         .padding(.horizontal, 16)
         .padding(.vertical, 9)
-        .background(Capsule().fill(Color.black.opacity(0.66)))
+        .background(Capsule().fill(Color.black.opacity(Theme.solid(0.66))))
         .opacity(visible ? 1 : 0)
         .offset(y: visible ? 0 : -10)
         .animation(.smooth(duration: 0.3), value: visible)

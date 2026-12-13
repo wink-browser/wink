@@ -85,10 +85,26 @@ enum EngineConfiguration {
             "MediaRouter", "DialMediaRouteProvider", "CastMediaRouteProvider",
             // Network error reporting to third parties.
             "NetworkErrorLogging", "Reporting",
+            // A page's own picture-in-picture window of HTML (Document
+            // Picture-in-Picture): in the engine's Alloy mode it came up as a
+            // blank tab and the page's request never answered, so pages aren't
+            // offered it and use what they have without it. A video's own
+            // picture in picture works (a video's right-click menu, View menu).
+            "DocumentPictureInPictureAPI",
         ]
         config.enabledFeatures = [
             "ReduceAcceptLanguage",
         ]
+        // A page plays no sound by itself until it has been clicked or typed in
+        // (muted video may), as in Safari and Chrome. Chromium's own default
+        // today, said here so that no change of default undoes it.
+        config.switches["autoplay-policy"] = "document-user-activation-required"
+        // A hidden Wink (an agent's own browser, or a test copy) never takes the
+        // Mac's media keys or Control Center's Now Playing from whoever is at the
+        // Mac: its pages' sound is no one's to pause there. (An everyday Wink
+        // keeps the engine's: what a tab plays shows in Now Playing, and the
+        // play/pause and track keys reach it, as in Chrome.)
+        if DebugDriver.isHeadless { config.disabledFeatures.append("HardwareMediaKeyHandling") }
 
         // A test run (the debug driver is on) can record everything the engine
         // sends over the network, to check that nothing goes out unasked.
@@ -100,6 +116,11 @@ enum EngineConfiguration {
         // ...point a name at a local test server ("MAP shop.dev 127.0.0.1")...
         if environment["WINK_DEBUG_DIR"] != nil, let rules = environment["WINK_DEBUG_RESOLVER_RULES"], !rules.isEmpty {
             config.switches["host-resolver-rules"] = rules
+        }
+        // ...trust the key of a test server's certificate, as if an authority had signed it (a test's
+        // stand-in for a site with a real certificate: the Mac's own trust settings are never touched)...
+        if environment["WINK_DEBUG_DIR"] != nil, let keys = environment["WINK_DEBUG_TRUSTED_KEYS"], !keys.isEmpty {
+            config.switches["ignore-certificate-errors-spki-list"] = keys
         }
         // ...and try the engine with more features off, to find which one talks.
         if environment["WINK_DEBUG_DIR"] != nil, let extra = environment["WINK_DEBUG_DISABLE_FEATURES"] {
@@ -150,6 +171,9 @@ enum PrivacyPreferences {
             "download.default_directory": DownloadManager.folder.path,
             // The smallest text a page shows (Settings › General); 0, Chromium's own, is any size.
             "webkit.webprefs.minimum_font_size": settings.minimumFontSize,
+            // The zoom every site shows unless zoomed by hand (Settings › General), which Chromium takes as Wink
+            // starts (PageZoom).
+            "partition.default_zoom_level": PageZoom.preference(settings.pageZoom),
         ]
     }
 }

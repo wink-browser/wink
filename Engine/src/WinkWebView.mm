@@ -6,6 +6,7 @@
 #include <CommonCrypto/CommonDigest.h>
 
 #include <algorithm>
+#include <cmath>
 #include <atomic>
 #include <cctype>
 #include <deque>
@@ -54,6 +55,9 @@ using wink::ToNS;
 @end
 @implementation WinkCertificateError
 @end
+
+@implementation WinkConnectionInfo
+@end
 @implementation WinkHistoryEntry
 @end
 
@@ -81,6 +85,10 @@ using wink::ToNS;
 /// Back from that page to the entry before it, exactly.
 - (void)wink_returnFromEnginePage:(NSString*)address;
 - (void)wink_engineDevToolsAnswer:(int)messageId success:(BOOL)success result:(NSData*)result;
+/// Page script run as if the user had just clicked (DevTools' user gesture): a
+/// right-click menu's choice is still the user's own after the click's few
+/// seconds of activation have run out.
+- (void)wink_runAsUserGesture:(NSString*)expression;
 /// YES, once, if the page's process just ended because this view ended it to
 /// get past a page that held on to its tab (the leave watch, further down).
 /// What was asked for is then asked again.
@@ -94,7 +102,11 @@ using wink::ToNS;
 /// The page that builds the given history has loaded: it builds it now.
 - (void)wink_buildHistory;
 - (void)wink_heardWho:(int)number pid:(int)pid tabs:(nullable NSArray<NSNumber*>*)tabs;
-- (void)wink_notifyBlocked:(NSInteger)total lastHost:(NSString*)host;
+/// The page's process, as it said when it started (0: ended, or not known).
+- (void)wink_notePagePid:(int)pid;
+- (void)wink_notifyBlocked:(NSInteger)total
+                  lastHost:(NSString*)host
+                   blocked:(NSDictionary<NSString*, NSDictionary<NSString*, NSNumber*>*>*)blocked;
 - (BOOL)wink_takesAppLink:(NSString*)url origin:(WinkAppLinkOrigin)origin;
 - (void)wink_setCertificateError:(WinkCertificateError*)error;
 /// Whether the next right-click menu is to be written down instead of shown
@@ -121,9 +133,16 @@ enum ContextCommand : int {
   kCmdSaveImage,
   kCmdCopyImage,
   kCmdCopyImageAddress,
+  kCmdCopyImageText,
   kCmdOpenMedia,
   kCmdDownloadMedia,
   kCmdCopyMediaAddress,
+  kCmdPictureInPicture,
+  kCmdMediaPlay,        // Play, or Pause
+  kCmdMediaMute,        // Mute, or Unmute
+  kCmdMediaLoop,
+  kCmdMediaControls,
+  kCmdMediaFullscreen,  // Enter Full Screen, or Exit Full Screen
   kCmdSearchSelection,
   kCmdAskAgent,
   kCmdAskAgentPage,
@@ -309,11 +328,12 @@ class CopyImageCallback : public CefDownloadImageCallback {
   IMPLEMENT_REFCOUNTING(CopyImageCallback);
 };
 
-// Hands a picture from the page to the app to share once it is fetched
-// (`info.image`), or, should it not come, its address alone.
+// Hands a picture from the page to the app once it is fetched (`info.image`),
+// or, should it not come, its address alone: to share it, or to read its words.
 class ShareImageCallback : public CefDownloadImageCallback {
  public:
-  ShareImageCallback(WinkWebView* view, WinkContextMenuInfo* info) : view_(view), info_(info) {}
+  ShareImageCallback(WinkWebView* view, WinkContextMenuInfo* info, WinkContextAction action)
+      : view_(view), info_(info), action_(action) {}
 
   void OnDownloadImageFinished(const CefString& image_url,
                                int http_status_code,
@@ -328,13 +348,14 @@ class ShareImageCallback : public CefDownloadImageCallback {
       info_.image = [[NSImage alloc] initWithData:data];
     }
     if ([view.delegate respondsToSelector:@selector(webView:performContextAction:info:)]) {
-      [view.delegate webView:view performContextAction:WinkContextActionShareImage info:info_];
+      [view.delegate webView:view performContextAction:action_ info:info_];
     }
   }
 
  private:
   __weak WinkWebView* view_;
   WinkContextMenuInfo* info_;
+  WinkContextAction action_;
   IMPLEMENT_REFCOUNTING(ShareImageCallback);
 };
 
@@ -387,6 +408,36 @@ NSString* EmailAddressOf(NSString* mailto) {
   NSRange query = [rest rangeOfString:@"?"];
   if (query.location != NSNotFound) rest = [rest substringToIndex:query.location];
   return rest.stringByRemovingPercentEncoding ?: rest;
+}
+
+/// The script that does `action` (a statement about `pick`) to the video or
+/// sound a right-click's menu was for, in the frame it is in: the element
+/// playing what the menu was for (`source`), at the point clicked when that's
+/// known (the main frame: `zoom` turns the click's points into the page's own),
+/// else the frame's only one playing it, or its largest video; open shadow
+/// roots are looked in too, and only videos when `videos_only`. The right-click
+/// is the user's own action, which a page needs to play sound or to ask for
+/// picture in picture or full screen.
+std::string MediaScript(const std::string& source, int x, int y, double zoom, bool videos_only,
+                        const std::string& action) {
+  CefRefPtr<CefValue> quoted = CefValue::Create();
+  quoted->SetString(source);
+  const std::string json = CefWriteJSON(quoted, JSON_WRITER_DEFAULT).ToString();
+  // (In thousandths: whole numbers read the same in any locale.)
+  const long scale = zoom > 0 ? std::max(1L, std::lround(zoom * 1000)) : 1000;
+  char numbers[128];
+  snprintf(numbers, sizeof(numbers), "x = %d * 1000 / %ld, y = %d * 1000 / %ld, known = %s", x, scale, y, scale,
+           zoom > 0 ? "true" : "false");
+  return std::string("(() => { const source = ") + (json.empty() ? "\"\"" : json) + ", " + numbers + ";"
+         " const kinds = " + (videos_only ? "['video']" : "['video', 'audio']") + ";"
+         " const media = []; const look = root => { for (const e of root.querySelectorAll('*')) {"
+         " if (kinds.includes(e.localName)) media.push(e); if (e.shadowRoot) look(e.shadowRoot); } }; look(document);"
+         " const box = v => v.getBoundingClientRect(); const area = v => box(v).width * box(v).height;"
+         " const at = v => known && x >= box(v).left && x <= box(v).right && y >= box(v).top && y <= box(v).bottom;"
+         " const playing = media.filter(v => source && v.currentSrc === source);"
+         " const pick = playing.find(at) || media.find(at) || (playing.length === 1 ? playing[0] : null)"
+         " || media.filter(v => v.localName === 'video' && area(v) > 0).sort((a, b) => area(b) - area(a))[0];"
+         " if (pick) { " + action + "; } })()";
 }
 
 WinkOpenDisposition MapDisposition(cef_window_open_disposition_t d) {
@@ -479,6 +530,22 @@ bool IsPassableCertificateError(cef_errorcode_t code) {
     default:
       return false;
   }
+}
+
+// The first organisation a certificate names for its owner (or signer); "" for none.
+NSString* OrganizationName(CefRefPtr<CefX509CertPrincipal> principal) {
+  if (!principal) return @"";
+  std::vector<CefString> organizations;
+  principal->GetOrganizationNames(organizations);
+  return organizations.empty() ? @"" : ToNS(organizations.front());
+}
+
+// The bytes of an engine value; nil for none.
+NSData* DataFrom(CefRefPtr<CefBinaryValue> value) {
+  if (!value || value->GetSize() == 0) return nil;
+  NSMutableData* bytes = [NSMutableData dataWithLength:value->GetSize()];
+  value->GetData(bytes.mutableBytes, value->GetSize(), 0);
+  return bytes;
 }
 
 WinkCertificateError* MakeCertificateError(cef_errorcode_t code, const CefString& url,
@@ -742,14 +809,25 @@ class WinkResourceHandler : public CefResourceRequestHandler {
       }
     } else {
       std::string matched;
-      if (blocker.ShouldBlock(url, request->GetFirstPartyForCookies().ToString(), &matched)) {
-        blocked_.fetch_add(1, std::memory_order_relaxed);
+      const std::string first_party = request->GetFirstPartyForCookies().ToString();
+      if (blocker.ShouldBlock(url, first_party, &matched)) {
         Record(url, request->GetMethod().ToString(), type, 0, 0, true, false);
+        // By the site of the page that asked, then the site refused (as the shield and the report name them).
+        // (Chromium's first party for cookies is the page's site already: its scheme and registrable domain.)
+        const std::string page_site(wink::ContentBlocker::HostOf(first_party));
+        std::string refused_site(wink::ContentBlocker::RegistrableDomain(matched));
+        if (refused_site.empty()) refused_site = matched;
+        bool counted = false;
         {
           std::lock_guard<std::mutex> lock(mutex_);
           blocked_ids_.insert(request->GetIdentifier());
           last_blocked_host_ = matched;
+          // Each address once a page: Chromium asks again for what it asked for ahead as it read the page (the
+          // first pictures of a page, say), and that is one thing refused, not two.
+          counted = blocked_urls_.size() >= kMaxBlockedUrls || blocked_urls_.insert(url).second;
+          if (counted) pending_blocks_[page_site][refused_site]++;
         }
+        if (counted) blocked_.fetch_add(1, std::memory_order_relaxed);
         NotifyBlocked();
         return RV_CANCEL;
       }
@@ -967,7 +1045,11 @@ class WinkResourceHandler : public CefResourceRequestHandler {
   }
 
   int BlockedCount() const { return blocked_.load(); }
-  void ResetBlocked() { blocked_.store(0); }
+  void ResetBlocked() {
+    blocked_.store(0);
+    std::lock_guard<std::mutex> lock(mutex_);
+    blocked_urls_.clear();
+  }
 
   // The view's own page, from memory (-initWithFrame:profile:ownPage:…).
   void ServeOwnPage(const std::string& address, const std::string& page, const std::string& policy) {
@@ -1065,13 +1147,22 @@ class WinkResourceHandler : public CefResourceRequestHandler {
     __weak WinkWebView* weak_view = view_;
     CefRefPtr<WinkResourceHandler> handler(this);  // keep alive until delivered
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 200 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+      // (Cleared before what's waiting is taken: a refusal from now on asks for a telling of its own.)
       handler->notify_pending_.store(false);
       std::string host;
+      std::map<std::string, std::map<std::string, int>> blocks;
       {
         std::lock_guard<std::mutex> lock(handler->mutex_);
         host = handler->last_blocked_host_;
+        blocks.swap(handler->pending_blocks_);
       }
-      [weak_view wink_notifyBlocked:handler->blocked_.load() lastHost:ToNS(host)];
+      NSMutableDictionary<NSString*, NSDictionary<NSString*, NSNumber*>*>* blocked = [NSMutableDictionary dictionary];
+      for (const auto& [page_site, refused] : blocks) {
+        NSMutableDictionary<NSString*, NSNumber*>* sites = [NSMutableDictionary dictionary];
+        for (const auto& [refused_site, count] : refused) sites[ToNS(refused_site)] = @(count);
+        blocked[ToNS(page_site)] = sites;
+      }
+      [weak_view wink_notifyBlocked:handler->blocked_.load() lastHost:ToNS(host) blocked:blocked];
     });
   }
 
@@ -1106,6 +1197,11 @@ class WinkResourceHandler : public CefResourceRequestHandler {
   std::atomic<bool> notify_pending_{false};
   std::mutex mutex_;
   std::string last_blocked_host_;
+  // What was refused since the view was last told: by the site of the page that asked, then the site refused.
+  std::map<std::string, std::map<std::string, int>> pending_blocks_;
+  // The page's addresses refused, each counted once (past this many, every refusal counts).
+  static constexpr size_t kMaxBlockedUrls = 5000;
+  std::unordered_set<std::string> blocked_urls_;
   std::string own_address_, own_page_, own_policy_;  // the view's own page, if it has one
   std::unordered_set<uint64_t> blocked_ids_;
   std::deque<Entry> entries_;
@@ -1220,6 +1316,10 @@ class WinkClient : public CefClient,
     resources_->ServeOwnPage(address, html, policy);
   }
 
+  // The view's one page is the tab's, opened again (restored as Wink starts, woken, reopened) with no other in its
+  // list, before it loads: come back to, as a longer list's page is, so no new visit.
+  void OpenedAgain() { after_restore_page_ = true; }
+
   CefRefPtr<CefLifeSpanHandler> GetLifeSpanHandler() override { return this; }
   CefRefPtr<CefDisplayHandler> GetDisplayHandler() override { return this; }
   CefRefPtr<CefLoadHandler> GetLoadHandler() override { return this; }
@@ -1268,6 +1368,10 @@ class WinkClient : public CefClient,
                      CefRefPtr<CefDictionaryValue>& extra_info,
                      bool* no_javascript_access) override {
     WinkWebView* view = view_;
+    // A page's own picture-in-picture window of HTML (Document Picture-in-
+    // Picture, turned off: EngineConfiguration) would come up as a blank
+    // tab, its request never answered. Should one be asked for, none opens.
+    if (target_disposition == CEF_WOD_NEW_PICTURE_IN_PICTURE) return true;
     // A new window for a link to another app is no window at all.
     if (LeadsToAnotherApp(target_url.ToString())) {
       HandToAnotherApp(target_url.ToString(), user_gesture ? WinkAppLinkOriginClick : WinkAppLinkOriginPage);
@@ -1681,6 +1785,7 @@ class WinkClient : public CefClient,
                                  const CefString& error_string) override {
     WinkWebView* view = view_;
     heard_from_.clear();  // whichever pages spoke up from that process are gone with it
+    [view wink_notePagePid:0];
     // Ended by Wink itself, to get past a page that held on to its tab: that
     // is no crash, and what the user asked for is asked again.
     if ([view wink_endedPageItself]) return;
@@ -1811,17 +1916,50 @@ class WinkClient : public CefClient,
       model->AddItem(kCmdOpenImage, "Open Image in New Tab");
       model->AddItem(kCmdSaveImage, "Save Image to Downloads");
       model->AddItem(kCmdCopyImage, "Copy Image");
+      model->AddItem(kCmdCopyImageText, "Copy Text from Image");
       model->AddItem(kCmdCopyImageAddress, "Copy Image Address");
       if (IsWebAddress(source) || StartsWith(source, "data:image/")) model->AddItem(kCmdShareImage, "Share Image…");
-    } else if ((media == CM_MEDIATYPE_VIDEO || media == CM_MEDIATYPE_AUDIO) &&
-               (StartsWith(source, "http://") || StartsWith(source, "https://"))) {
+    } else if (media == CM_MEDIATYPE_VIDEO || media == CM_MEDIATYPE_AUDIO) {
+      const bool video = media == CM_MEDIATYPE_VIDEO;
+      // Picture in picture for any video that can have it, a stream too, as in
+      // Safari and Chrome (not one whose page turned it off).
+      const int state = params->GetMediaStateFlags();
+      const bool floated = video && (state & CM_MEDIAFLAG_PICTURE_IN_PICTURE);
+      const bool floatable = video && (floated || (state & CM_MEDIAFLAG_CAN_PICTURE_IN_PICTURE));
+      // What its own controls do, for one whose page hid them or gave it none,
+      // as in Safari: play or pause it, its sound, looping (not a live stream),
+      // the controls themselves (a video's: an audio player without them would
+      // vanish, as in Chrome), full screen. Nothing for one that failed to load.
+      const bool playable = !(state & CM_MEDIAFLAG_IN_ERROR);
       // Only a file with an address of its own: a stream a page pieces
       // together (most video sites) has nothing to open or fetch.
-      const bool video = media == CM_MEDIATYPE_VIDEO;
-      separate();
-      model->AddItem(kCmdOpenMedia, video ? "Open Video in New Tab" : "Open Audio in New Tab");
-      model->AddItem(kCmdDownloadMedia, video ? "Download Video" : "Download Audio");
-      model->AddItem(kCmdCopyMediaAddress, video ? "Copy Video Address" : "Copy Audio Address");
+      const bool addressed = StartsWith(source, "http://") || StartsWith(source, "https://");
+      if (playable || floatable) separate();
+      if (playable) {
+        model->AddItem(kCmdMediaPlay, (state & CM_MEDIAFLAG_PAUSED) ? "Play" : "Pause");
+        if (state & CM_MEDIAFLAG_HAS_AUDIO) {
+          model->AddItem(kCmdMediaMute, (state & CM_MEDIAFLAG_MUTED) ? "Unmute" : "Mute");
+        }
+        if (state & CM_MEDIAFLAG_CAN_LOOP) {
+          model->AddCheckItem(kCmdMediaLoop, "Loop");
+          model->SetChecked(kCmdMediaLoop, (state & CM_MEDIAFLAG_LOOP) != 0);
+        }
+        if (state & CM_MEDIAFLAG_CAN_TOGGLE_CONTROLS) {
+          model->AddCheckItem(kCmdMediaControls, "Show Controls");
+          model->SetChecked(kCmdMediaControls, (state & CM_MEDIAFLAG_CONTROLS) != 0);
+        }
+        if (video) {
+          model->AddItem(kCmdMediaFullscreen,
+                         browser->GetHost()->IsFullscreen() ? "Exit Full Screen" : "Enter Full Screen");
+        }
+      }
+      if (floatable) model->AddItem(kCmdPictureInPicture, floated ? "Exit Picture in Picture" : "Enter Picture in Picture");
+      if (addressed) {
+        separate();
+        model->AddItem(kCmdOpenMedia, video ? "Open Video in New Tab" : "Open Audio in New Tab");
+        model->AddItem(kCmdDownloadMedia, video ? "Download Video" : "Download Audio");
+        model->AddItem(kCmdCopyMediaAddress, video ? "Copy Video Address" : "Copy Audio Address");
+      }
     }
     if (flags & CM_TYPEFLAG_SELECTION) {
       separate();
@@ -1881,7 +2019,11 @@ class WinkClient : public CefClient,
       NSString* title = ShownMenuTitle(ToNS(model->GetLabelAt(i)));
       const bool enabled = model->IsEnabledAt(i);
       if (enabled && choose && [title isEqualToString:choose]) chosen = model->GetCommandIdAt(i);
-      [titles addObject:enabled ? title : [title stringByAppendingString:@" (off)"]];
+      // (A check item's mark as "Loop ✓", and a disabled item as "… (off)".)
+      NSString* shown = model->GetTypeAt(i) == MENUITEMTYPE_CHECK && model->IsCheckedAt(i)
+                            ? [title stringByAppendingString:@" \u2713"]
+                            : title;
+      [titles addObject:enabled ? shown : [shown stringByAppendingString:@" (off)"]];
     }
     [view wink_setCapturedContextMenu:titles];
     if (chosen >= 0) {
@@ -1901,6 +2043,42 @@ class WinkClient : public CefClient,
     if (!view) return false;
     if (command_id == kCmdInspect) {
       [view inspectElementAtPoint:NSMakePoint(params->GetXCoord(), params->GetYCoord())];
+      return true;
+    }
+    if (command_id == kCmdPictureInPicture || (command_id >= kCmdMediaPlay && command_id <= kCmdMediaFullscreen)) {
+      const int state = params->GetMediaStateFlags();
+      if (command_id == kCmdMediaFullscreen && browser->GetHost()->IsFullscreen()) {
+        browser->GetHost()->ExitFullscreen(true);
+        return true;
+      }
+      // What the item said is what it does, whatever the page did meanwhile.
+      auto set = [&](const char* property, bool on) {
+        return std::string("pick.") + property + " = " + (on ? "true" : "false");
+      };
+      std::string action;
+      switch (command_id) {
+        case kCmdPictureInPicture:
+          action = (state & CM_MEDIAFLAG_PICTURE_IN_PICTURE)
+                       ? "if (document.pictureInPictureElement) document.exitPictureInPicture().catch(() => {})"
+                       : "pick.requestPictureInPicture().catch(() => {})";
+          break;
+        case kCmdMediaPlay:
+          action = (state & CM_MEDIAFLAG_PAUSED) ? "pick.play().catch(() => {})" : "pick.pause()";
+          break;
+        case kCmdMediaMute: action = set("muted", !(state & CM_MEDIAFLAG_MUTED)); break;
+        case kCmdMediaLoop: action = set("loop", !(state & CM_MEDIAFLAG_LOOP)); break;
+        case kCmdMediaControls: action = set("controls", !(state & CM_MEDIAFLAG_CONTROLS)); break;
+        default: action = "pick.requestFullscreen().catch(() => {})"; break;
+      }
+      const bool videos_only = command_id == kCmdPictureInPicture || command_id == kCmdMediaFullscreen ||
+                               command_id == kCmdMediaControls;
+      const double zoom = frame->IsMain() ? std::pow(1.2, browser->GetHost()->GetZoomLevel()) : 0;
+      const std::string script = MediaScript(params->GetSourceUrl().ToString(), params->GetXCoord(),
+                                             params->GetYCoord(), zoom, videos_only, action);
+      // The page's own frame as if clicked, however long the menu was up; a
+      // frame inside it has the right-click's own few seconds.
+      if (frame->IsMain()) [view wink_runAsUserGesture:ToNS(script)];
+      else frame->ExecuteJavaScript(script, frame->GetURL(), 0);
       return true;
     }
     if (command_id >= kCmdSpellingGuess && command_id < kCmdSpellingGuessEnd) {
@@ -1949,6 +2127,7 @@ class WinkClient : public CefClient,
       case kCmdTranslate: action = WinkContextActionTranslate; break;
       case kCmdShareLink: action = WinkContextActionShareLink; break;
       case kCmdShareImage: action = WinkContextActionShareImage; break;
+      case kCmdCopyImageText: action = WinkContextActionCopyImageText; break;
       case kCmdSharePage: action = WinkContextActionSharePage; break;
       case kCmdCopyLinkWithHighlight: action = WinkContextActionCopyLinkWithHighlight; break;
       case kCmdAddLinkToReadingList: action = WinkContextActionAddLinkToReadingList; break;
@@ -1960,8 +2139,8 @@ class WinkClient : public CefClient,
     info.sourceURL = source;
     info.selectionText = command_id == kCmdAskAgentPage ? @"" : ToNS(params->GetSelectionText());
     info.location = NSMakePoint(params->GetXCoord(), params->GetYCoord());
-    if (command_id == kCmdShareImage) {  // (the picture itself, once fetched)
-      browser->GetHost()->DownloadImage(params->GetSourceUrl(), false, 0, false, new ShareImageCallback(view, info));
+    if (command_id == kCmdShareImage || command_id == kCmdCopyImageText) {  // (the picture itself, once fetched)
+      browser->GetHost()->DownloadImage(params->GetSourceUrl(), false, 0, false, new ShareImageCallback(view, info, action));
       return true;
     }
     if ([view.delegate respondsToSelector:@selector(webView:performContextAction:info:)]) {
@@ -2189,6 +2368,9 @@ class WinkClient : public CefClient,
       std::erase(heard_from_, who);
       heard_from_.push_back(who);
       if (heard_from_.size() > 32) heard_from_.pop_front();
+      // (Its process, which the Task Manager names it by even once it's stuck in a script.)
+      CefRefPtr<CefListValue> args = message->GetArgumentList();
+      if (args->GetSize() > 0 && args->GetType(0) == VTYPE_INT) [view_ wink_notePagePid:args->GetInt(0)];
     } else {
       const int number = message->GetArgumentList()->GetInt(0);
       if (number > pong_ && number <= ping_) pong_ = number;
@@ -2402,6 +2584,7 @@ NSView* ShownPageView(NSView* root) {
   void (^_sleepDone)(BOOL slept); // a sleep on its way: what it tells, once it knows
   BOOL _endingToSleep;            // the page's process was ended for the tab to sleep: its end is no crash
   BOOL _pageAsleep;               // asleep with its history: -wake loads the page again
+  int _pagePid;                   // the page's process, as it said (the helper's "wink.here"); 0: not known
   void (^_whenEnded)(void);       // asked for before that process was gone: done once it is
   int _workersAsk;                // the DevTools question for the workers running, before ending a process; 0: none
   std::string _workersSite;       // ...of this site (SiteKey)
@@ -2582,7 +2765,10 @@ static __weak id<WinkDownloadObserver> g_download_observer;
                       current:(NSInteger)index {
   if (index < 0 || index >= (NSInteger)entries.count || entries.count < 2) {
     NSString* only = index >= 0 && index < (NSInteger)entries.count ? entries[index].url : entries.firstObject.url;
-    return [self initWithFrame:frame profile:profile initialURL:only popupHost:NO];
+    if ((self = [self initWithFrame:frame profile:profile initialURL:only popupHost:NO]) && only.length) {
+      _client->OpenedAgain();
+    }
+    return self;
   }
   // (Its browser may start inside this, on the page that builds the list: which builds it once it has loaded.)
   if ((self = [self initWithFrame:frame profile:profile initialURL:kRestoreBuild popupHost:NO])) {
@@ -3185,6 +3371,40 @@ static std::string SiteKey(const CefString& address) {
   return _pageAsleep;
 }
 
+- (void)askProcesses:(void (^)(int pagePid, NSDictionary<NSNumber*, NSString*>* frames))done {
+  if (!_browser || _closed || _pageAsleep) {
+    done(0, @{});
+    return;
+  }
+  std::vector<CefString> identifiers;
+  _browser->GetFrameIdentifiers(identifiers);
+  if (identifiers.empty()) {
+    done(_pagePid, @{});
+    return;
+  }
+  __block int page = 0;
+  __block NSUInteger waiting = identifiers.size();
+  NSMutableDictionary<NSNumber*, NSString*>* frames = [NSMutableDictionary dictionary];
+  __weak WinkWebView* weak = self;
+  for (const CefString& identifier : identifiers) {
+    CefRefPtr<CefFrame> frame = _browser->GetFrameByIdentifier(identifier);
+    const bool main = frame && frame->IsMain();
+    NSString* address = frame ? ToNS(frame->GetURL()) : @"";
+    [self wink_askWho:frame patience:1.0 answer:^(int pid, NSArray<NSNumber*>* tabs) {
+      if (pid > 0 && main) page = pid;
+      if (pid > 0 && !main && !frames[@(pid)]) frames[@(pid)] = address;
+      if (--waiting > 0) return;
+      WinkWebView* view = weak;
+      if (view && page > 0) view->_pagePid = page;
+      done(page > 0 ? page : (view ? view->_pagePid : 0), frames);
+    }];
+  }
+}
+
+- (void)wink_notePagePid:(int)pid {
+  _pagePid = pid;
+}
+
 - (void)wake {
   __weak WinkWebView* weak = self;
   if (![self wink_wakeFor:^{ [weak wink_loadWoken]; }] && _pageAsleep) {
@@ -3383,9 +3603,11 @@ static std::string SiteKey(const CefString& address) {
   }
 }
 
-- (void)wink_notifyBlocked:(NSInteger)total lastHost:(NSString*)host {
-  if ([self.delegate respondsToSelector:@selector(webView:didBlockRequestsTotal:lastHost:)]) {
-    [self.delegate webView:self didBlockRequestsTotal:total lastHost:host];
+- (void)wink_notifyBlocked:(NSInteger)total
+                  lastHost:(NSString*)host
+                   blocked:(NSDictionary<NSString*, NSDictionary<NSString*, NSNumber*>*>*)blocked {
+  if ([self.delegate respondsToSelector:@selector(webView:didBlockRequestsTotal:lastHost:blocked:)]) {
+    [self.delegate webView:self didBlockRequestsTotal:total lastHost:host blocked:blocked];
   }
 }
 
@@ -3513,6 +3735,10 @@ static std::string SiteKey(const CefString& address) {
   if (_browser) _browser->GetHost()->SetZoomLevel(zoomLevel);
 }
 
+- (double)defaultZoomLevel {
+  return _browser ? _browser->GetHost()->GetDefaultZoomLevel() : 0;
+}
+
 - (BOOL)canZoomIn {
   return _browser && _browser->GetHost()->CanZoom(CEF_ZOOM_COMMAND_IN);
 }
@@ -3611,6 +3837,16 @@ static std::string SiteKey(const CefString& address) {
   _browser->GetHost()->SetFocus(true);
 }
 
+- (void)wink_runAsUserGesture:(NSString*)expression {
+  if (!_browser || _closed) return;
+  [self wink_observeDevTools];
+  _engineAsks = (_engineAsks + 2) % 100000;
+  CefRefPtr<CefDictionaryValue> params = CefDictionaryValue::Create();
+  params->SetString("expression", ToCef(expression));
+  params->SetBool("userGesture", true);
+  _browser->GetHost()->ExecuteDevToolsMethod(kEngineDevToolsMessages + _engineAsks, "Runtime.evaluate", params);
+}
+
 - (void)exitContentFullscreen {
   if (_browser && _browser->GetHost()->IsFullscreen()) _browser->GetHost()->ExitFullscreen(true);
 }
@@ -3665,6 +3901,32 @@ static std::string SiteKey(const CefString& address) {
   if (!status) return NO;
   // Chromium's CERT_STATUS_ALL_ERRORS: the low 16 bits and the top 8.
   return ((uint32_t)status->GetCertStatus() & 0xFF00FFFFu) != 0;
+}
+
+- (WinkConnectionInfo*)connectionInfo {
+  if (!_browser) return nil;
+  CefRefPtr<CefNavigationEntry> entry = _browser->GetHost()->GetVisibleNavigationEntry();
+  CefRefPtr<CefSSLStatus> status = entry ? entry->GetSSLStatus() : nullptr;
+  CefRefPtr<CefX509Certificate> certificate = status ? status->GetX509Certificate() : nullptr;
+  if (!certificate) return nil;
+  WinkConnectionInfo* info = [WinkConnectionInfo new];
+  info.certificateStatus = (uint32_t)status->GetCertStatus();
+  info.certificateErrors = (info.certificateStatus & 0xFF00FFFFu) != 0;  // (as pageHasCertificateErrors)
+  info.subject = PrincipalName(certificate->GetSubject());
+  info.issuer = PrincipalName(certificate->GetIssuer());
+  info.subjectOrganization = OrganizationName(certificate->GetSubject());
+  info.issuerOrganization = OrganizationName(certificate->GetIssuer());
+  info.validFrom = FromBaseTime(certificate->GetValidStart());
+  info.validUntil = FromBaseTime(certificate->GetValidExpiry());
+  NSMutableArray<NSData*>* chain = [NSMutableArray array];
+  if (NSData* own = DataFrom(certificate->GetDEREncoded())) [chain addObject:own];
+  CefX509Certificate::IssuerChainBinaryList issuers;
+  certificate->GetDEREncodedIssuerChain(issuers);
+  for (const auto& issuer : issuers) {
+    if (NSData* data = DataFrom(issuer)) [chain addObject:data];
+  }
+  info.chain = chain;
+  return info;
 }
 
 #pragma mark - DevTools protocol

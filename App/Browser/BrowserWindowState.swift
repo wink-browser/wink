@@ -103,6 +103,8 @@ final class BrowserWindowState {
     /// A selection's "Translate “…”": the Mac's translation popover shows the
     /// words, pointing at where they were right-clicked (TranslationAnchorView).
     var translation: PageTranslation?
+    /// Languages Translate Page needs, which the Mac is asked to download in this window (PageTranslator).
+    var languageDownload: LanguageDownload?
 
     @ObservationIgnored let privateProfile: WinkProfile?
 

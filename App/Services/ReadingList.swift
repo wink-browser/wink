@@ -223,7 +223,7 @@ final class ReadingListMenu: NSObject, NSMenuDelegate {
 
     @objc func open(_ sender: NSMenuItem) {
         guard let url = sender.representedObject as? String else { return }
-        let inNewTab = NSApp.currentEvent?.modifierFlags.contains(.command) ?? false
+        let inNewTab = NSEvent.choosingWithCommand
         ReadingList.shared.open(url, in: nil, inNewTab: inNewTab)
     }
 

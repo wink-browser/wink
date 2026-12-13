@@ -33,6 +33,9 @@ enum ImportWindow {
         AppDelegate.activate()
     }
 
+    /// It's this window (⌘W closes it, rather than a tab behind it).
+    static func owns(_ other: NSWindow) -> Bool { other === window }
+
     /// Debug driver: presses Import in the open window.
     static func startForTesting() { model?.start() }
 }

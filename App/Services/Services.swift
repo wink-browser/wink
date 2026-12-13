@@ -475,16 +475,10 @@ final class PrivacyStats {
     static let shared = PrivacyStats()
 
     var blockedThisSession = 0
-    private(set) var topHosts: [String: Int] = [:]
 
-    func recordBlocked(host: String) {
-        blockedThisSession += 1
-        guard !host.isEmpty else { return }
-        topHosts[Site.registrableDomain(host), default: 0] += 1
-    }
-
-    var ranked: [(host: String, count: Int)] {
-        topHosts.sorted { $0.value > $1.value }.prefix(12).map { ($0.key, $0.value) }
+    /// Requests refused (the engine tells of them a few times a second, with how many each time).
+    func recordBlocked(_ count: Int) {
+        if count > 0 { blockedThisSession += count }
     }
 }
 

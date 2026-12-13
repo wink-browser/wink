@@ -117,7 +117,7 @@ A model turn costs seconds; a tool call costs milliseconds. So Wink spends its e
 
 ### A private, headless browser
 
-`wink-mcp --headless` gives an agent its own browser instead of yours: an invisible Wink with a fresh, throwaway profile in a temporary folder. It starts on the first tool call and is deleted, profile and all, when the session ends. Run as many as you like side by side, in parallel sessions or in CI on a Mac (Wink's own CI drives one through `Tests/agent_e2e.py` on every change). Nobody watches a private instance, so its prompts answer themselves, as Playwright never asks; hidden and system folders still can't be uploaded.
+`wink-mcp --headless` gives an agent its own browser instead of yours: an invisible Wink with a fresh, throwaway profile in a temporary folder. It starts on the first tool call and is deleted, profile and all, when the session ends. Run as many as you like side by side, in parallel sessions or in CI on a Mac (Wink's own CI drives one through `Tests/agent_e2e.py` on every change). Nobody watches a private instance, so its prompts answer themselves, as Playwright never asks; hidden and system folders still can't be uploaded. Nor does it reach for the Mac itself: its windows, and Chromium's own such as a floating picture-in-picture video, stay invisible, and a page's sound in it never shows in Control Center's Now Playing or takes the keyboard's play/pause and track keys from whoever is at the Mac.
 
 ```json
 { "mcpServers": { "wink-headless": { "command": "/Applications/Wink.app/Contents/MacOS/wink-mcp", "args": ["--headless"] } } }

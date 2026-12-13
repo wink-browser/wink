@@ -199,10 +199,11 @@ struct PageFailureView: View {
     }
 
     private var crashed: some View {
-        VStack(spacing: 14) {
-            mark("exclamationmark.triangle")
-            Text("This page stopped working").font(.system(size: 17, weight: .semibold))
-            Text("Something in the page made it crash. Your other tabs are fine.")
+        let text = CrashText.describe(endedInTaskManager: state.activeTab?.endedInTaskManager == true)
+        return VStack(spacing: 14) {
+            mark(text.symbol)
+            Text(text.title).font(.system(size: 17, weight: .semibold))
+            Text(text.detail)
                 .font(.system(size: 13)).foregroundStyle(.secondary)
             Button("Reload") { controller.reload() }
                 .controlSize(.large)
@@ -298,7 +299,7 @@ struct PageFailureView: View {
         }
         .padding(14)
         .frame(maxWidth: 460, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.primary.opacity(0.045)))
+        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Theme.fill(0.045)))
         .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Theme.hairline))
     }
 
@@ -318,5 +319,16 @@ struct PageFailureView: View {
             .font(.system(size: 34, weight: .light))
             .foregroundStyle(tint.map { AnyShapeStyle($0) } ?? AnyShapeStyle(.secondary))
             .accessibilityHidden(true)
+    }
+}
+
+/// What a tab whose page's process ended says: it crashed, or it was ended in the Task Manager.
+enum CrashText {
+    static func describe(endedInTaskManager: Bool) -> (symbol: String, title: String, detail: String) {
+        endedInTaskManager
+            ? ("xmark.octagon", "This page was ended",
+               "Its process was ended in the Task Manager. Reload to load it again.")
+            : ("exclamationmark.triangle", "This page stopped working",
+               "Something in the page made it crash. Your other tabs are fine.")
     }
 }

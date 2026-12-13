@@ -59,6 +59,8 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, TabHo
     var activeTab: Tab? { state.activeTab }
     /// The address bar's editing, in whichever pill is on screen.
     private(set) lazy var addressEditor = AddressEditor(controller: self)
+    /// The site's information, from the lock at the start of the address.
+    private(set) lazy var siteInfo = SiteInfoPresenter(controller: self)
 
     init(state: BrowserWindowState, frame: NSRect? = nil) {
         self.state = state
@@ -127,15 +129,17 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, TabHo
     // MARK: - Tabs
 
     /// A new tab for `url`, in front (`activate`) or behind; one behind loads at once unless `loadNow` is false: then
-    /// it loads when first shown, as a window's restored tabs do, called `title` meanwhile.
+    /// it loads when first shown, as a window's restored tabs do, called `title` meanwhile. `comingBack`: a tab
+    /// reopened or duplicated, whose page is no new visit.
     @discardableResult
     func newTab(url: String?, activate: Bool = true, after anchor: Tab? = nil, pinned: Bool = false,
                 profile: WinkProfile? = nil, profileKind: TabProfileKind? = nil, schemeAssumed: Bool = false,
-                history: KeptHistory? = nil, title: String = "", loadNow: Bool = true) -> Tab {
+                history: KeptHistory? = nil, comingBack: Bool = false, title: String = "", loadNow: Bool = true) -> Tab {
         let kind = profileKind ?? (state.isPrivate ? .privateBrowsing : .standard)
         let tab = Tab(url: url ?? "", isPinned: pinned, profile: profile ?? state.defaultProfile, profileKind: kind)
         tab.schemeAssumed = schemeAssumed
         tab.savedHistory = history  // (Back and Forward, for a tab reopened or duplicated)
+        tab.comingBack = comingBack
         tab.host = self
         tab.favicon = FaviconCache.shared.image(for: Site.host(of: tab.url))
         if !title.isEmpty { tab.title = title }
@@ -225,7 +229,7 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, TabHo
     /// Brings a closed tab back to its place among the tabs (see RecentlyClosed).
     func reopenTab(url: String, title: String, pinned: Bool, at index: Int, history: KeptHistory? = nil,
                    scroll: PageScroll? = nil) {
-        let tab = newTab(url: url, activate: true, pinned: pinned, history: history)
+        let tab = newTab(url: url, activate: true, pinned: pinned, history: history, comingBack: true)
         if let scroll { tab.lastScroll = scroll; tab.scrollWhenLoaded(scroll) }
         // Its name until the page gives it again.
         if tab.title.isEmpty { tab.title = title }
@@ -251,7 +255,7 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, TabHo
 
     func duplicate(_ tab: Tab) {
         // Back and Forward too, and where the page is scrolled to (asked of it as the copy loads).
-        let copy = newTab(url: tab.url, activate: true, after: tab, history: tab.keptHistory)
+        let copy = newTab(url: tab.url, activate: true, after: tab, history: tab.keptHistory, comingBack: true)
         Task { @MainActor in
             await tab.noteScroll()
             if let spot = tab.keptScroll { copy.scrollWhenLoaded(spot) }
@@ -423,11 +427,12 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, TabHo
         switch step {
         case .zoomIn: return view.canZoomIn
         case .zoomOut: return view.canZoomOut
-        case .actualSize: return view.canResetZoom
+        case .actualSize: return PageZoom.canReset(tab)
         }
     }
 
-    /// Zooms the page in front a step, or back to actual size. Chromium keeps
+    /// Zooms the page in front a step, or back to actual size: the page zoom
+    /// of Settings (PageZoom). Chromium keeps
     /// zoom per site, so every tab of that site follows: all are read again.
     /// Reader has a zoom of its own (ReaderZoom), which every Reader page
     /// follows. With the address bar off screen, the new zoom shows a moment
@@ -442,9 +447,9 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, TabHo
             }
         } else if let view = tab.webView {
             switch step {
-            case .zoomIn: view.zoomIn()
-            case .zoomOut: view.zoomOut()
-            case .actualSize: view.resetZoom()
+            case .zoomIn: view.zoomIn(); PageZoom.zoomedByHand(tab)
+            case .zoomOut: view.zoomOut(); PageZoom.zoomedByHand(tab)
+            case .actualSize: PageZoom.reset(tab)
             }
         }
         for window in AppDelegate.shared?.windows ?? [self] {
@@ -1174,6 +1179,51 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, TabHo
 
     /// View › Show Reader (⌥⌘R) and the address bar's Reader button: Reader
     /// for the page in front, or the page again.
+    /// View › Enter Picture in Picture: the front tab's video floats in a
+    /// window of its own, over every other, as from a video's right-click
+    /// menu: the one playing (the largest of them), else the largest, of those
+    /// whose page lets them out. A video
+    /// in a frame of another site is out of reach from here; its own
+    /// right-click menu has it. Played with the user's own action, which a page
+    /// needs to ask for picture in picture.
+    func enterPictureInPicture() {
+        guard let tab = state.activeTab, tab.hasPage else { return }
+        Task { @MainActor [weak self] in
+            let answer = try? await tab.cdp.send("Runtime.evaluate", [
+                "expression": Self.pictureInPictureScript, "userGesture": true, "awaitPromise": true, "returnByValue": true,
+            ])
+            let said = ((answer?["result"] as? [String: Any])?["value"] as? String) ?? "error"
+            switch said {
+            case "entered": break
+            case "none": self?.flash("No video here to show in Picture in Picture")
+            case "refused": self?.flash("This video’s page keeps it out of Picture in Picture")
+            default: self?.flash("This video can’t be shown in Picture in Picture")
+            }
+        }
+    }
+
+    /// Finds the page's video (its frames of the same site and open shadow
+    /// roots too) and asks for it in picture in picture; says how it went.
+    private static let pictureInPictureScript = """
+        (async () => {
+          const videos = [];
+          const look = root => {
+            for (const e of root.querySelectorAll('*')) {
+              if (e.localName === 'video') videos.push(e);
+              if (e.shadowRoot) look(e.shadowRoot);
+              if (e.localName === 'iframe') { try { if (e.contentDocument) look(e.contentDocument); } catch (_) {} }
+            }
+          };
+          look(document);
+          const area = v => { const r = v.getBoundingClientRect(); return r.width * r.height; };
+          const shown = videos.filter(v => area(v) > 0 && v.readyState > 0).sort((a, b) => area(b) - area(a));
+          const allowed = shown.filter(v => !v.disablePictureInPicture);
+          const pick = allowed.find(v => !v.paused) || allowed[0];
+          if (!pick) return shown.length ? 'refused' : 'none';
+          try { await pick.requestPictureInPicture(); return 'entered'; } catch (e) { return 'error ' + e.name; }
+        })()
+        """
+
     func toggleReader() {
         guard let tab = state.activeTab else { return }
         hidePicker.stop()
@@ -1185,6 +1235,19 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, TabHo
     }
 
     @objc func toggleReaderFromButton(_ sender: Any?) { toggleReader() }
+
+    /// Translate Page (View › Translate to …, the bar's button): translates the page in front, or puts its own words
+    /// back (PageTranslator). Not over Reader, which shows the page's words as they are when it opens.
+    func toggleTranslation() {
+        guard let tab = state.activeTab, tab.reader == nil else { return }
+        if tab.translation.isOn {
+            PageTranslator.showOriginal(tab)
+        } else {
+            PageTranslator.translate(tab)
+        }
+    }
+
+    @objc func translateFromButton(_ sender: Any?) { toggleTranslation() }
 
     func tabReaderChanged(_ tab: Tab) {
         guard state.tabs.contains(where: { $0.id == tab.id }), !tab.isClosing, !tab.closeRequested,
@@ -1449,6 +1512,8 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, TabHo
             flash("Added to Reading List")
         case .copyLinkWithHighlight:
             HighlightLinks.copy(from: tab, pageURL: info.pageURL) { [weak self] in self?.flash($0) }
+        case .copyImageText:
+            ImageText.copy(from: info.image) { [weak self] in self?.flash($0) }
         default:
             break
         }
@@ -1811,6 +1876,7 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, TabHo
             tab.host = self
             tab.favicon = FaviconCache.shared.image(for: Site.host(of: saved.url))
             tab.savedHistory = saved.history?.checked.flatMap { $0.current.url == tab.url ? $0 : nil }
+            tab.comingBack = true
             if let spot = saved.scroll?.worthKeeping, spot.url == tab.url {
                 tab.lastScroll = spot
                 tab.scrollWhenLoaded(spot)  // (once it loads: now for the tab in front, the others when selected)

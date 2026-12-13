@@ -83,6 +83,8 @@ final class Tab: NSObject, Identifiable, WinkWebViewDelegate {
     var blockedCount = 0
     var lastBlockedHost = ""
     var hasCrashed = false
+    /// Its page's process was ended in the Task Manager (so its page didn't crash: it was ended).
+    var endedInTaskManager = false
     var statusText = ""
     /// Windows the page on screen tried to open by itself, with no click behind
     /// them, and that Wink held back: their addresses, oldest first ("" for a
@@ -104,12 +106,29 @@ final class Tab: NSObject, Identifiable, WinkWebViewDelegate {
     var readerAvailable = false
     /// Reader, on screen over the page (see Reader.swift).
     private(set) var reader: ReaderPage?
+    /// Translate Page (PageTranslator): whether the page on screen can be translated, is being, or is.
+    var translation: PageTranslator.State = .none
+    /// The language this tab translates the pages that come in it from, since a page in it was translated (until
+    /// Show Original), as in Chrome.
+    @ObservationIgnored var translatesFrom: String?
+    @ObservationIgnored var translationCheck: Task<Void, Never>?
+    @ObservationIgnored var translationJob: Task<Void, Never>?
+    /// One more each time the tab shows another document, or none: an answer about the one before is no answer.
+    @ObservationIgnored var translationGeneration = 0
+    /// How many requests the Translation framework had for this tab's page (a label the page repeats goes once).
+    @ObservationIgnored var translationRequests = 0
+    /// The page's title as Translate Page wrote it (spaces as the engine gives a title): Wink's words, not the
+    /// page's, so History keeps the page's own.
+    @ObservationIgnored var translatedTitle: String?
     /// What shows the tab's page: Reader when it is on, else the page itself.
     var contentView: WinkWebView? { reader?.view ?? webView }
     /// The page's zoom in percent (100 is actual size), as last read. Chromium
     /// keeps zoom per site, so it changes with the page, and with a zoom in any
     /// tab of the same site (BrowserWindowController.zoom reads them all again).
     private(set) var zoomPercent = 100
+    /// Whether that is the zoom the page shows unless zoomed by hand: Settings' page zoom (PageZoom), and for
+    /// Reader its own 100%. The address bar's zoom chip shows when it isn't.
+    var zoomIsDefault: Bool { zoomPercent == (reader == nil ? WinkSettings.shared.pageZoom : 100) }
 
     /// Reads the page's zoom again: after a zoom, or once another page is there.
     func refreshZoom() {
@@ -130,6 +149,9 @@ final class Tab: NSObject, Identifiable, WinkWebViewDelegate {
     /// page (the sign-in, Back), while `url`, which history, the session,
     /// closed tabs, Copy, Share, Handoff and agents read, has neither.
     @ObservationIgnored private var addressToLoad: String?
+    /// The tab's page is come back to when its next view is made (Wink started again, the tab was reopened or
+    /// duplicated, or put to sleep without its view): no new visit, whether or not it has a list to build too.
+    @ObservationIgnored var comingBack = false
     /// The Back and Forward list the tab's next view is built with, while the tab has no view of its own to keep
     /// it (Wink started again, the tab was reopened or duplicated, or put to sleep without its view), or that
     /// view is still building it. See KeptHistory.
@@ -272,11 +294,18 @@ final class Tab: NSObject, Identifiable, WinkWebViewDelegate {
         let view: WinkWebView
         if let saved = savedHistory, addressToLoad == nil, !schemeAssumed, saved.current.url == url {
             view = WinkWebView(frame: frame, profile: profile, history: saved.entries, current: saved.index)
+        } else if comingBack, addressToLoad == nil, !schemeAssumed, !url.isEmpty {
+            // Its one page (KeptHistory keeps no list of one), come back to as a longer list's is.
+            let only = WinkHistoryEntry()
+            only.url = askedURL
+            only.title = title
+            view = WinkWebView(frame: frame, profile: profile, history: [only], current: 0)
         } else {
             savedHistory = nil  // (another page was asked for meanwhile: the list was for one no longer there)
             view = WinkWebView(frame: frame, profile: profile, initialURL: url.isEmpty ? nil : askedURL)
         }
         addressToLoad = nil
+        comingBack = false
         attach(view)
         return view
     }
@@ -312,6 +341,7 @@ final class Tab: NSObject, Identifiable, WinkWebViewDelegate {
         webView = view
         isAsleep = false
         hasCrashed = false
+        endedInTaskManager = false
         // What is hidden of its pages, before its first one comes (its browser starts with the view, before this).
         HiddenItems.shared.apply(to: self)
     }
@@ -326,6 +356,7 @@ final class Tab: NSObject, Identifiable, WinkWebViewDelegate {
     /// about it goes, and a question still out about it comes to nothing.
     private func forgetPage() {
         pageGeneration += 1
+        Listening.shared.pageGone(self)  // (what was being read of it went with it)
         readerCheck?.cancel()
         readerCheck = nil
         if readerAvailable { readerAvailable = false }
@@ -367,6 +398,7 @@ final class Tab: NSObject, Identifiable, WinkWebViewDelegate {
         guard reader == nil else { return true }
         guard pageGeneration == generation, self.webView === webView, !isClosing, !closeRequested,
               let article = ReaderArticle(value) else { return false }
+        Listening.shared.pageGone(self)  // (the page under Reader was being read)
         reader = ReaderPage(article: article, sourceURL: source, tab: self, frame: webView.frame)
         refreshZoom()
         host?.tabReaderChanged(self)
@@ -376,6 +408,7 @@ final class Tab: NSObject, Identifiable, WinkWebViewDelegate {
     /// Reader goes, and the page shows again as it was.
     func closeReader() {
         guard let reader else { return }
+        Listening.shared.pageGone(self)  // (Reader's page, or the page under it, was being read)
         // Keys in Reader go back to the page (out of Reader first: a view
         // hidden with the keys hands them to the next one along).
         let window = reader.view.window
@@ -416,6 +449,7 @@ final class Tab: NSObject, Identifiable, WinkWebViewDelegate {
                     if slept {
                         self.closeReader()
                         self.forgetPage()
+                        PageTranslator.reset(self)
                         self.isAsleep = true
                         self.isLoading = false
                         self.stopAudio()
@@ -505,8 +539,10 @@ final class Tab: NSObject, Identifiable, WinkWebViewDelegate {
     private func sleepWithoutView() {
         guard let webView, !isClosing else { return }
         savedHistory = keptHistory  // (built again when it wakes)
+        comingBack = true
         closeReader()
         forgetPage()
+        PageTranslator.reset(self)
         sleeping = true
         self.webView = nil
         isAsleep = true
@@ -523,12 +559,14 @@ final class Tab: NSObject, Identifiable, WinkWebViewDelegate {
     func close() {
         guard !isClosing else { return }
         closeRequested = true
+        Listening.shared.pageGone(self)
         closeReader()
         if let webView {
             Task { await noteScroll() }  // (for the tab reopened: its page answers before it goes)
             webView.closeBrowserForce(false)
         } else {
             isClosing = true
+            PageTranslator.reset(self)
             host?.tabWillClose(self)
         }
     }
@@ -575,6 +613,7 @@ final class Tab: NSObject, Identifiable, WinkWebViewDelegate {
         }
         if hasCrashed || webView == nil {
             hasCrashed = false
+            endedInTaskManager = false
             webView?.loadURL(url)
         } else {
             webView?.reload()  // (a page that came from a form asks first: `tabWantsToSendFormAgain`)
@@ -683,6 +722,7 @@ final class Tab: NSObject, Identifiable, WinkWebViewDelegate {
         }
         updateCertificateProblem(webView)
         SiteZoom.resetIfForgotten(self)  // (a site whose zoom was forgotten, before Wink quit)
+        PageZoom.settle(self)  // (Settings' page zoom, changed since Wink started)
         refreshZoom()  // (another site's page has that site's zoom)
         host?.tabDidNavigate(self)
     }
@@ -695,8 +735,10 @@ final class Tab: NSObject, Identifiable, WinkWebViewDelegate {
     func webView(_ webView: WinkWebView, didChangeTitle title: String) {
         guard title != self.title else { return }
         self.title = title
-        // (A page that didn't load has the engine's error page for a title: not one to keep.)
-        if !isPrivate && agentOwnerID == nil && loadFailure == nil { HistoryStore.shared.updateTitle(title, for: url) }
+        // (A page that didn't load has the engine's error page for a title: not one to keep. Nor is Translate
+        // Page's, of the page's own.)
+        let translated = translatedTitle != nil && translatedTitle == title.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        if !isPrivate && agentOwnerID == nil && loadFailure == nil && !translated { HistoryStore.shared.updateTitle(title, for: url) }
         // The window is named after its page (the Window menu, Mission
         // Control), and the session remembers the name.
         host?.tabDidNavigate(self)
@@ -766,6 +808,7 @@ final class Tab: NSObject, Identifiable, WinkWebViewDelegate {
         loadFailure = nil
         certificateError = nil
         hasCrashed = false
+        endedInTaskManager = false
         hasAskedForAnotherApp = false
         pageDialogsShown = 0
         webView.silencesJavaScriptDialogs = false  // another page: it may speak
@@ -776,6 +819,7 @@ final class Tab: NSObject, Identifiable, WinkWebViewDelegate {
         _cdp?.invalidateIsolatedWorld()
         closeReader()
         forgetPage()
+        PageTranslator.reset(self)  // (another document)
         if favicon == nil || Site.host(of: url) != Site.host(of: faviconURL ?? "") {
             favicon = FaviconCache.shared.image(for: Site.host(of: url))
         }
@@ -795,9 +839,11 @@ final class Tab: NSObject, Identifiable, WinkWebViewDelegate {
         // visited once: Back, Forward and Reload add nothing.
         if newVisit, !isPrivate, profileKind == .standard, agentOwnerID == nil, loadFailure == nil {
             HistoryStore.shared.recordVisit(url: url, title: title)
+            PrivacyReport.shared.visited(self)  // (the site visited, for the Privacy Report)
         }
         ReadingList.shared.pageLoaded(in: self)  // (a page of the Reading List with no copy yet gets one)
         checkReadable()
+        PageTranslator.check(self)  // (whether it's in a language you read)
     }
 
     func webView(_ webView: WinkWebView, didFailLoadWithError errorCode: Int, description: String, url: String,
@@ -886,6 +932,7 @@ final class Tab: NSObject, Identifiable, WinkWebViewDelegate {
         isClosing = true
         closeReader()
         stopAudio()
+        PageTranslator.reset(self)
         host?.tabWillClose(self)
     }
 
@@ -895,11 +942,14 @@ final class Tab: NSObject, Identifiable, WinkWebViewDelegate {
     }
 
     func webView(_ webView: WinkWebView, renderProcessDidTerminateWithStatus status: Int) {
+        // (Killed, a moment after a process was ended there: TS_PROCESS_WAS_KILLED.)
+        endedInTaskManager = status == 1 && TaskManager.model.endedJustNow
         hasCrashed = true
         isLoading = false
         stopAudio()
         closeReader()
         forgetPage()
+        PageTranslator.reset(self)
     }
 
     func webView(_ webView: WinkWebView, didFindMatches count: Int, activeMatch: Int, finalUpdate: Bool) {
@@ -907,10 +957,13 @@ final class Tab: NSObject, Identifiable, WinkWebViewDelegate {
         findActiveMatch = activeMatch
     }
 
-    func webView(_ webView: WinkWebView, didBlockRequestsTotal totalBlocked: Int, lastHost host: String) {
+    func webView(_ webView: WinkWebView, didBlockRequestsTotal totalBlocked: Int, lastHost host: String,
+                 blocked: [String: [String: NSNumber]]) {
         blockedCount = totalBlocked
         lastBlockedHost = host
-        PrivacyStats.shared.recordBlocked(host: host)
+        // (Each refusal once: the engine tells of several at a time.)
+        PrivacyStats.shared.recordBlocked(blocked.values.reduce(0) { $0 + $1.values.reduce(0) { $0 + $1.intValue } })
+        PrivacyReport.shared.blocked(blocked, in: self)
     }
 
     func webView(_ webView: WinkWebView, requestPermissions kinds: WinkPermissionKinds, origin: String,

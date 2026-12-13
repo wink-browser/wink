@@ -117,8 +117,13 @@ struct ShieldsPopover: View {
                     .help("Forget these answers and reload the page, so that the site asks again")
                 Divider()
             }
-            Button("Forget This Site…") { ContentBlockerService.shared.forget(site: site, tab: tab) }
-                .controlSize(.small)
+            HStack {
+                Button("Forget This Site…") { ContentBlockerService.shared.forget(site: site, tab: tab) }
+                Spacer()
+                Button("Privacy Report") { PrivacyReportWindow.show() }
+                    .help("The trackers and ad servers Wink blocked on the websites you visited")
+            }
+            .controlSize(.small)
         }
         .padding(16)
         .frame(width: 300)
@@ -179,6 +184,10 @@ struct TabRow: View {
             RoundedRectangle(cornerRadius: Theme.rowRadius, style: .continuous)
                 .fill(isActive ? Theme.rowSelected : (hovering ? Theme.rowHover : .clear))
         )
+        .overlay(
+            RoundedRectangle(cornerRadius: Theme.rowRadius, style: .continuous)
+                .strokeBorder(isActive ? Theme.rowSelectedEdge : .clear)
+        )
         .contentShape(Rectangle())
         .onHover { hovering = $0 }
         .onTapGesture { controller.select(tab) }
@@ -225,7 +234,8 @@ struct TabAsksMark: View {
     }
 }
 
-/// The speaker on a tab that is making sound, or is muted. Click to mute or unmute.
+/// The speaker on a tab that is making sound, or is muted, or is being read aloud (Listen to Page). Click to mute or
+/// unmute; a tab being read pauses or goes on.
 struct TabAudioButton: View {
     enum Style {
         /// In a row, beside the title.
@@ -239,14 +249,16 @@ struct TabAudioButton: View {
     @State private var hovering = false
 
     var body: some View {
-        if tab.isPlayingAudio || tab.isAudioMuted {
-            let muted = tab.isAudioMuted
+        let reading = Listening.shared.isReading(tab)
+        if reading || tab.isPlayingAudio || tab.isAudioMuted {
+            let muted = reading ? Listening.shared.phase == .paused : tab.isAudioMuted
             let badge = style == .badge
-            Button { tab.isAudioMuted.toggle() } label: {
+            let help = reading ? (muted ? "Resume Listening" : "Pause Listening") : (muted ? "Unmute Tab" : "Mute Tab")
+            Button { if reading { Listening.shared.togglePause() } else { tab.isAudioMuted.toggle() } } label: {
                 Image(systemName: muted ? "speaker.slash.fill" : "speaker.wave.2.fill")
                     .font(.system(size: badge ? 7.5 : 10, weight: .semibold))
                     .contentTransition(.symbolEffect(.replace))
-                    .foregroundStyle(muted ? Color.secondary : Color.primary.opacity(0.75))
+                    .foregroundStyle(muted ? Color.secondary : Color.primary.opacity(DisplayOptions.shared.increaseContrast ? 1 : 0.75))
                     .frame(width: badge ? 15 : 18, height: badge ? 15 : 18)
                     .background {
                         if badge {
@@ -260,8 +272,8 @@ struct TabAudioButton: View {
             }
             .buttonStyle(.plain)
             .onHover { hovering = $0 }
-            .help(muted ? "Unmute Tab" : "Mute Tab")
-            .accessibilityLabel(muted ? "Unmute Tab" : "Mute Tab")
+            .help(help)
+            .accessibilityLabel(help)
         }
     }
 }
@@ -274,7 +286,7 @@ struct TabCloseButton: View {
         Button { controller.closeTab(tab) } label: {
             Image(systemName: "xmark").font(.system(size: 9, weight: .bold))
                 .frame(width: 18, height: 18)
-                .background(Circle().fill(Color.primary.opacity(0.08)))
+                .background(Circle().fill(Theme.fill(0.08)))
         }
         .buttonStyle(.plain)
         .foregroundStyle(.secondary)
@@ -392,9 +404,9 @@ struct PinnedTile: View {
             .frame(maxWidth: .infinity)
             .frame(height: 42)
             .background(RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(isActive ? Theme.rowSelected : Color.primary.opacity(hovering ? 0.07 : 0.04)))
+                .fill(isActive ? Theme.rowSelected : Theme.fill(hovering ? 0.07 : 0.04)))
             .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .strokeBorder(isActive ? Color.accentColor.opacity(0.35) : .clear))
+                .strokeBorder(Theme.tileEdge(selected: isActive)))
             .contentShape(Rectangle())
             .onHover { hovering = $0 }
             .onTapGesture { controller.select(tab) }
@@ -539,7 +551,7 @@ struct DownloadsGlyph: View {
             Image(systemName: "arrow.down.circle").font(.system(size: 13))
         } else if let fraction = downloads.overallFraction {
             ZStack {
-                Circle().stroke(Color.primary.opacity(0.2), lineWidth: 1.3)
+                Circle().stroke(Theme.line(0.2), lineWidth: 1.3)
                 Circle().trim(from: 0, to: max(0.03, fraction))
                     .stroke(Color(nsColor: Theme.cobaltNS), style: StrokeStyle(lineWidth: 1.6, lineCap: .round))
                     .rotationEffect(.degrees(-90))
@@ -611,7 +623,7 @@ struct DownloadBar: View {
             let width = proxy.size.width
             let tint = paused ? Color.secondary.opacity(0.55) : Color(nsColor: Theme.cobaltNS)
             ZStack(alignment: .leading) {
-                Capsule().fill(Color.primary.opacity(0.1))
+                Capsule().fill(Theme.line(0.1))
                 if let fraction {
                     Capsule().fill(tint)
                         .frame(width: max(3, width * fraction))
@@ -718,7 +730,7 @@ struct DownloadRow: View {
         Button(action: run) {
             Image(systemName: symbol).font(.system(size: 10.5, weight: .semibold))
                 .frame(width: 22, height: 22)
-                .background(Circle().fill(Color.primary.opacity(0.07)))
+                .background(Circle().fill(Theme.fill(0.07)))
                 .contentShape(Circle())
         }
         .buttonStyle(.plain).foregroundStyle(.secondary)

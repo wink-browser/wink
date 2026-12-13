@@ -17,6 +17,7 @@ enum MainMenu {
             item("Welcome to Wink…", #selector(AppDelegate.showWelcome(_:))),
             .separator(),
             item("Settings…", #selector(AppDelegate.showSettings(_:)), ","),
+            item("Privacy Report", #selector(AppDelegate.privacyReportAction(_:))),
             .separator(),
             servicesItem(),
             .separator(),
@@ -102,6 +103,9 @@ enum MainMenu {
             alsoBy(item("Downloads (⇧⌘J)", #selector(AppDelegate.toggleDownloadsAction(_:)), "j", [.command, .shift])),
             .separator(),
             item("Show Reader", #selector(AppDelegate.toggleReaderAction(_:)), "r", [.command, .option]),
+            item("Translate Page", #selector(AppDelegate.translatePageAction(_:))),
+            item("Listen to Page", #selector(AppDelegate.listenAction(_:)), "u", [.command, .shift]),
+            item("Pause Listening", #selector(AppDelegate.pauseListeningAction(_:))),
             item("Hide Distracting Items…", #selector(AppDelegate.hideDistractingItemsAction(_:))),
             item("Show Hidden Items", #selector(AppDelegate.showHiddenItemsAction(_:))),
             .separator(),
@@ -116,6 +120,7 @@ enum MainMenu {
             item("Zoom Out", #selector(AppDelegate.zoomOutAction(_:)), "-"),
             .separator(),
             item("Enter Full Screen", #selector(NSWindow.toggleFullScreen(_:)), "f", [.command, .control], target: nil),
+            item("Enter Picture in Picture", #selector(AppDelegate.pictureInPictureAction(_:))),
             .separator(),
             item("View Page Source", #selector(AppDelegate.viewSourceAction(_:)), "u", [.command, .option]),
             item("Developer Tools", #selector(AppDelegate.devToolsAction(_:)), "i", [.command, .option]),
@@ -180,6 +185,9 @@ enum MainMenu {
             item("Pin Tab", #selector(AppDelegate.pinTabAction(_:)), "d", [.command, .shift]),
             item("Move Tab to New Window", #selector(AppDelegate.moveTabToNewWindowAction(_:))),
             item("Merge All Windows", #selector(AppDelegate.mergeAllWindowsAction(_:))),
+            .separator(),
+            // What each tab takes of memory and the processor, as in Chrome's Window menu.
+            item("Task Manager", #selector(AppDelegate.taskManagerAction(_:))),
             .separator(),
         ]
         for index in 0..<9 {
@@ -392,7 +400,7 @@ final class HistoryMenu: NSObject, NSMenuDelegate {
 
     @objc func visit(_ sender: NSMenuItem) {
         guard let url = sender.representedObject as? String, let app = AppDelegate.shared else { return }
-        let inNewTab = NSApp.currentEvent?.modifierFlags.contains(.command) ?? false
+        let inNewTab = NSEvent.choosingWithCommand
         (app.activeWindow ?? app.makeWindow(isPrivate: false)).show(url, inNewTab: inNewTab)
     }
 }

@@ -33,6 +33,33 @@ NS_ASSUME_NONNULL_BEGIN
 
 typedef void (^WinkVoidBlock)(void);
 
+/// One of Wink's processes, measured as Activity Monitor measures it
+/// (Window › Task Manager): Wink's own, or one of its engine's.
+@interface WinkProcess : NSObject
+@property (nonatomic, readonly) int pid;
+/// "browser" (Wink's own), "renderer" (pages and frames), "gpu", "utility"
+/// or "other".
+@property (nonatomic, readonly, copy) NSString *kind;
+/// What a utility process serves, as Chromium names it
+/// ("network.mojom.NetworkService"); for the others, the kind Chromium gave
+/// it ("gpu-process"); empty for Wink's own.
+@property (nonatomic, readonly, copy) NSString *service;
+/// Its memory footprint in bytes: Activity Monitor's Memory column.
+@property (nonatomic, readonly) int64_t memory;
+/// The processor time it has used since it started, in seconds.
+@property (nonatomic, readonly) double cpuTime;
+@end
+
+/// A task as Chromium's task manager lists it: a page, a frame, a worker, a
+/// process of the engine's. Only its name and kind (Chromium's own numbers
+/// for it aren't measured again in this engine: WinkProcess has them).
+@interface WinkTask : NSObject
+/// "browser", "gpu", "utility", "renderer", "worker" or "other".
+@property (nonatomic, readonly, copy) NSString *kind;
+/// Chromium's name for it ("Spare Renderer", "Tab: …").
+@property (nonatomic, readonly, copy) NSString *title;
+@end
+
 /// Owns the lifetime of the Chromium engine in the browser process.
 NS_SWIFT_UI_ACTOR
 @interface WinkRuntime : NSObject
@@ -66,6 +93,17 @@ NS_SWIFT_UI_ACTOR
 @property (class, nonatomic, copy, nullable) WinkVoidBlock allBrowsersClosedHandler;
 /// Invoked when the user launches Wink again while it is already running.
 @property (class, nonatomic, copy, nullable) void (^relaunchHandler)(NSArray<NSString *> *arguments);
+
+/// Wink's own process, then each of the engine's (its children), measured
+/// now.
+@property (class, readonly) NSArray<WinkProcess *> *processes;
+/// Ends one of the engine's page processes, as Activity Monitor's Force Quit
+/// does: the pages and frames in it stop, and their tabs say so. NO if `pid`
+/// isn't one (any more): Wink's own and its other processes are never ended.
++ (BOOL)endPageProcess:(int)pid NS_SWIFT_NAME(endPageProcess(_:));
+/// Chromium's tasks, in its order (for what has no page of Wink's: Chromium
+/// keeps a spare page process ready, say).
+@property (class, readonly) NSArray<WinkTask *> *tasks;
 
 @property (class, readonly) NSString *chromiumVersion;
 @property (class, readonly) NSString *engineVersion;

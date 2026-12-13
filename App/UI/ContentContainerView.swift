@@ -25,6 +25,10 @@ final class ContentContainerView: NSView {
     /// Development (DebugDriver `state`): where the bar is, while it shows.
     var hideBarFrame: NSRect? { hideBarHost.isHidden ? nil : hideBarHost.frame }
     private let findHost: NSHostingView<FindBarView>
+    /// Listen to Page's player, over the page being read.
+    private let listenHost: NSHostingView<ListenBarView>
+    /// Development (DebugDriver `state`): where the player is, while it shows.
+    var listenBarFrame: NSRect? { listenHost.isHidden ? nil : listenHost.frame }
     private let promptHost: PromptHostView
     private let agentPillHost: NSHostingView<AgentPillView>
     private let agentLogHost: NSHostingView<AgentLogView>
@@ -38,6 +42,7 @@ final class ContentContainerView: NSView {
     /// Where the Mac's translation popover points (a selection's "Translate “…”").
     private let translationHost: PassthroughHostingView<TranslationAnchorView>
     private var loop: ObservationLoop?
+    private var displayLoop: ObservationLoop?
     private var fullBleed = false
 
     private var state: BrowserWindowState { controller.state }
@@ -49,6 +54,7 @@ final class ContentContainerView: NSView {
         progressHost = PassthroughHostingView(rootView: ProgressBarView(state: state))
         statusHost = PassthroughHostingView(rootView: StatusBubbleView(state: state))
         findHost = NSHostingView(rootView: FindBarView(state: state, controller: controller))
+        listenHost = NSHostingView(rootView: ListenBarView())
         promptHost = PromptHostView(rootView: PromptStackView(state: state, controller: controller))
         promptHost.answer = { [weak controller] accept in controller?.answerPageDialogInFront(accept) ?? false }
         agentPillHost = NSHostingView(rootView: AgentPillView(state: state, controller: controller))
@@ -75,14 +81,14 @@ final class ContentContainerView: NSView {
         clip.layer?.borderWidth = 0.5
         addSubview(clip)
 
-        for overlay in [emptyHost, failureHost, historyHost, bookmarksHost, glow, agentOverlay, hideOverlay, progressHost, statusHost, findHost,
-                        promptHost, hideBarHost, agentLogHost, agentPillHost] as [NSView] {
+        for overlay in [emptyHost, failureHost, historyHost, bookmarksHost, glow, agentOverlay, hideOverlay, progressHost, statusHost, listenHost,
+                        findHost, promptHost, hideBarHost, agentLogHost, agentPillHost] as [NSView] {
             overlay.isHidden = true
             clip.addSubview(overlay)
         }
         // Overlays float over the page; the titlebar's safe area must not
         // push them down (that is what misaligned the old glow).
-        for host in [emptyHost, failureHost, historyHost, bookmarksHost, progressHost, statusHost, findHost, promptHost, hideBarHost,
+        for host in [emptyHost, failureHost, historyHost, bookmarksHost, progressHost, statusHost, listenHost, findHost, promptHost, hideBarHost,
                      agentLogHost, agentPillHost] as [NSView] {
             (host as? any SafeAreaIgnoring)?.ignoreSafeArea()
         }
@@ -113,6 +119,8 @@ final class ContentContainerView: NSView {
             _ = self.state.agentLogExpanded
             _ = self.state.winkyBarVisible
             _ = WinkSettings.shared.agentPillMinimized
+            _ = Listening.shared.phase
+            _ = Listening.shared.readingTabID
             if self.state.agentLogExpanded { _ = AgentHub.shared.activity.count }
             _ = self.state.notice
             if let tab = self.state.activeTab {
@@ -121,6 +129,8 @@ final class ContentContainerView: NSView {
                 _ = AgentHub.shared.controller(of: tab)?.isPaused
             }
         }, onChange: { [weak self] in self?.updateOverlays() })
+        displayLoop = ObservationLoop(track: { _ = DisplayOptions.shared.increaseContrast },
+                                      onChange: { [weak self] in self?.updateAppearance() })
         updateOverlays()
     }
 
@@ -133,7 +143,7 @@ final class ContentContainerView: NSView {
         guard value != fullBleed else { return }
         fullBleed = value
         clip.layer?.cornerRadius = value ? 0 : Theme.contentRadius
-        clip.layer?.borderWidth = value ? 0 : 0.5
+        updateAppearance()
         layer?.shadowOpacity = value ? 0 : 0.12
         glow.cornerRadius = value ? 0 : Theme.contentRadius
         updateOverlays()
@@ -141,7 +151,10 @@ final class ContentContainerView: NSView {
 
     func updateAppearance() {
         effectiveAppearance.performAsCurrentDrawingAppearance {
-            clip.layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.6).cgColor
+            // (Firm with Increase Contrast, as the Mac's own edges are.)
+            let firm = DisplayOptions.shared.increaseContrast
+            clip.layer?.borderWidth = fullBleed ? 0 : (firm ? 1 : 0.5)
+            clip.layer?.borderColor = NSColor.separatorColor.withAlphaComponent(firm ? 1 : 0.6).cgColor
             clip.layer?.backgroundColor = NSColor.textBackgroundColor.cgColor
         }
     }
@@ -275,6 +288,7 @@ final class ContentContainerView: NSView {
             if let page = tab?.contentView { page.focusContent() } else { window?.makeFirstResponder(nil) }
         }
         findHost.isHidden = !state.findBarVisible || tab == nil || state.historyShown || state.bookmarksShown
+        listenHost.isHidden = tab.map { !Listening.shared.isReading($0) } ?? true || state.historyShown || state.bookmarksShown
         hideOverlay.isHidden = !state.hidePicking
         hideBarHost.isHidden = !state.hidePicking
         promptHost.isHidden = state.shownPrompts.isEmpty
@@ -354,6 +368,13 @@ final class ContentContainerView: NSView {
             agentPillHost.frame.origin.y = bar.frame.minY - agentPillHost.frame.height - 8
             agentLogHost.frame.origin.y = agentPillHost.frame.minY - agentLogHost.frame.height - 6
         }
+        // Listen to Page's player: at the foot of the page, over Winky's bar or an agent's pill when they're there.
+        let listen = listenHost.fittingSize
+        var listenBottom = b.height - 14
+        if let bar = winkyBarHost, !bar.isHidden { listenBottom = min(listenBottom, bar.frame.minY - 8) }
+        if !agentPillHost.isHidden { listenBottom = min(listenBottom, agentPillHost.frame.minY - 8) }
+        listenHost.frame = NSRect(x: ((b.width - listen.width) / 2).rounded(), y: (listenBottom - listen.height).rounded(),
+                                  width: listen.width, height: listen.height)
         fullscreenHintHost.frame = NSRect(x: 0, y: 0, width: b.width, height: 90)
         translationHost.frame = b  // (the page's own: a point in it is one in the page)
         for case let view as WinkWebView in clip.subviews { view.frame = b }
